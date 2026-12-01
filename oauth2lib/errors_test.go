@@ -603,7 +603,7 @@ func TestClassifyTransportErrorForeignContextErrors(t *testing.T) {
 	}
 	var netErr net.Error
 	err := classifyTransportError(t.Context(), context.DeadlineExceeded)
-	if !errors.As(err, &netErr) || !netErr.Timeout() || !netErr.Temporary() {
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
 		t.Errorf("classifyTransportError(DeadlineExceeded) = %v, want a timeout net.Error", err)
 	}
 }

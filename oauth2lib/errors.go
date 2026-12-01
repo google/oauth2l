@@ -404,8 +404,12 @@ func (e *detachedError) Unwrap() error { return e.cause }
 // net.Error, but it does not unwrap to context.DeadlineExceeded.
 type timeoutError struct{ msg string }
 
-func (e *timeoutError) Error() string   { return e.msg }
-func (e *timeoutError) Timeout() bool   { return true }
+func (e *timeoutError) Error() string { return e.msg }
+func (e *timeoutError) Timeout() bool { return true }
+
+// Temporary is deprecated in net.Error; it is here only so that
+// timeoutError still implements net.Error. Callers should use Timeout or
+// errors.Is(err, ErrTransient).
 func (e *timeoutError) Temporary() bool { return true }
 
 func isClientCertAlert(err error) bool {
