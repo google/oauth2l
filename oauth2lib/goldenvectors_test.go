@@ -128,9 +128,9 @@ func isImpersonatedJSONVector(t *testing.T, v goldenvectors.Vector) bool {
 // parseAndImpersonate builds impersonated_service_account credentials with
 // ParseImpersonatedServiceAccountJSON, SourceConfig, BuildCredentials and
 // Impersonate, mapping the fields as buildImpersonatedFromJSON does:
-// Config.Scopes win over the JSON's, and Endpoint stays empty, so IAM is
-// called in the source's universe. Its JSON is nil, as for any Impersonate
-// result.
+// Config.Scopes, cleaned as validateConfig does, win over the JSON's, and
+// Endpoint stays empty, so IAM is called in the source's universe. Its JSON
+// is nil, as for any Impersonate result.
 func parseAndImpersonate(ctx context.Context, t *testing.T, c goldenvectors.Config, keyPEM string, client *http.Client) *auth.Credentials {
 	t.Helper()
 	cfg := vectorConfig(t, c, keyPEM, client)
@@ -143,8 +143,8 @@ func parseAndImpersonate(ctx context.Context, t *testing.T, c goldenvectors.Conf
 		t.Fatalf("BuildCredentials(SourceConfig()) error = %v", err)
 	}
 	scopes := a.Scopes
-	if len(cfg.Scopes) > 0 {
-		scopes = cfg.Scopes
+	if cs := cleanScopes(cfg.Scopes); len(cs) > 0 {
+		scopes = cs
 	}
 	creds, err := Impersonate(ctx, &ImpersonationConfig{
 		Source:    src,
