@@ -95,9 +95,15 @@ const (
 	// error wraps a *tls.CertificateVerificationError whose Err is an
 	// x509.UnknownAuthorityError.
 	TransportErrorServerCertUntrusted = "server_cert_untrusted"
+	// TransportErrorClientCertAlert means the server rejected the client's
+	// certificate with a TLS bad_certificate alert. crypto/tls reports it
+	// as a *net.OpError with Op "remote error" whose Err is an unexported
+	// alert type with the text "tls: bad certificate"; tests can't build
+	// that type, so they use tls.AlertError(42), which has the same text.
+	TransportErrorClientCertAlert = "client_cert_alert"
 )
 
-var transportErrorTypes = []string{TransportErrorNetwork, TransportErrorClientCertRefused, TransportErrorClientTimeout, TransportErrorServerCertUntrusted}
+var transportErrorTypes = []string{TransportErrorNetwork, TransportErrorClientCertRefused, TransportErrorClientTimeout, TransportErrorServerCertUntrusted, TransportErrorClientCertAlert}
 
 // Vector is one test case.
 type Vector struct {
@@ -279,6 +285,12 @@ func (v Vector) Validate() error {
 		if in.Impersonation.Target == "" {
 			add("input.impersonation.target is empty")
 		}
+		if len(in.Impersonation.Scopes) == 0 {
+			add("input.impersonation.scopes is empty")
+		}
+		if in.Impersonation.LifetimeSeconds < 0 {
+			add("input.impersonation.lifetime_seconds is negative")
+		}
 	}
 
 	for i, ex := range v.Exchanges {
@@ -286,7 +298,7 @@ func (v Vector) Validate() error {
 		if r.Method == "" || r.URL == "" {
 			add("exchange %d: request needs method and url", i)
 		}
-		if len(r.JSON) > 0 && (r.Form != nil || r.Assertion != nil) {
+		if !isEmptyJSON(r.JSON) && (r.Form != nil || r.Assertion != nil) {
 			add("exchange %d: request has both a JSON and a form body", i)
 		}
 		if _, ok := r.Form["assertion"]; ok && r.Assertion != nil {
@@ -294,7 +306,7 @@ func (v Vector) Validate() error {
 		}
 		resp := ex.Response
 		bodies := 0
-		for _, set := range []bool{len(resp.Body) > 0, resp.BodyText != "", resp.TransportError != nil} {
+		for _, set := range []bool{!isEmptyJSON(resp.Body), resp.BodyText != "", resp.TransportError != nil} {
 			if set {
 				bodies++
 			}

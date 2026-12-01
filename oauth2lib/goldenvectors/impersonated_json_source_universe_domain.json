@@ -1,12 +1,12 @@
 {
   "name": "impersonated_json_source_universe_domain",
-  "description": "impersonated_service_account JSON whose source_credentials are in universe example.com: the source keeps its universe and token_uri, the credentials report example.com, and IAM is called at https://iamcredentials.example.com/. The host in service_account_impersonation_url is not used, as in google-auth.",
+  "description": "impersonated_service_account JSON whose source_credentials are in universe example.com: the source keeps its universe and token_uri, the credentials report example.com, and IAM is called at https://iamcredentials.example.com/. The host in service_account_impersonation_url (iamcredentials.googleapis.com) is not used, as in google-auth.",
   "python": "google/auth/impersonated_credentials.py Credentials.from_impersonated_service_account_info, _make_iam_token_request",
   "input": {
     "config": {
       "credentials_json": {
         "type": "impersonated_service_account",
-        "service_account_impersonation_url": "https://iamcredentials.example.com/v1/projects/-/serviceAccounts/target@project.iam.gserviceaccount.com:generateAccessToken",
+        "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@project.iam.gserviceaccount.com:generateAccessToken",
         "source_credentials": {
           "type": "authorized_user",
           "client_id": "client-id.apps.googleusercontent.com",

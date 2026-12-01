@@ -121,6 +121,17 @@ response. The types are `TransportError*` constants in package
   timeout error. `message` only describes it.
 - `server_cert_untrusted`: the client rejected the server's certificate. The
   error wraps `&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}`.
+- `client_cert_alert`: the server rejected the client's certificate with a TLS
+  bad_certificate alert. crypto/tls reports it as a `*net.OpError` with
+  `Op: "remote error"` whose `Err` is an unexported alert type with the text
+  `"tls: bad certificate"`. Build it as
+  `&net.OpError{Op: "remote error", Net: "tcp", Err: tls.AlertError(42)}`,
+  which has the same text; don't rely on the `Err` type.
+
+For `client_timeout`, `server_cert_untrusted` and `client_cert_alert`, the
+returned error must still let callers find the cause with `errors.As`: a
+`net.Error` whose `Timeout()` is true, a `*tls.CertificateVerificationError`,
+and a `*net.OpError` with Op `"remote error"` and the alert's text.
 
 No vector cancels the caller's context, so no expected error may match
 `context.DeadlineExceeded` or `context.Canceled`, even after a client timeout.

@@ -89,6 +89,15 @@ func TestValidate(t *testing.T) {
 		}},
 		{name: "network_error", mutate: lastExchangeError(&TransportError{Message: "reset"})},
 		{name: "client_timeout", mutate: lastExchangeError(&TransportError{Message: "timeout", Type: TransportErrorClientTimeout})},
+		{name: "client_cert_alert", mutate: lastExchangeError(&TransportError{Message: "bad certificate", Type: TransportErrorClientCertAlert})},
+		{name: "null_request_json_with_form", mutate: func(v *Vector) {
+			v.Exchanges[0].Request.JSON = json.RawMessage(`null`)
+			v.Exchanges[0].Request.Form = map[string]string{}
+		}},
+		{name: "null_body_with_transport_error", mutate: func(v *Vector) {
+			lastExchangeError(&TransportError{Message: "reset"})(v)
+			v.Exchanges[0].Response.Body = json.RawMessage(` null `)
+		}},
 		{name: "every_kind_and_sentinel", mutate: func(v *Vector) {
 			v.Expected.Token = nil
 			v.Expected.Error = &Error{Kind: KindReauthRequired, Is: []string{ErrReauthRequired, ErrAccessDenied, ErrCAADenied, ErrInvalidGrant, ErrTransient}}
@@ -127,6 +136,14 @@ func TestValidate(t *testing.T) {
 			impersonation(v)
 			v.Input.Impersonation.Target = ""
 		}, "input.impersonation.target is empty"},
+		{"empty_impersonation_scopes", func(v *Vector) {
+			impersonation(v)
+			v.Input.Impersonation.Scopes = nil
+		}, "input.impersonation.scopes is empty"},
+		{"negative_impersonation_lifetime", func(v *Vector) {
+			impersonation(v)
+			v.Input.Impersonation.LifetimeSeconds = -1
+		}, "input.impersonation.lifetime_seconds is negative"},
 		{"no_method", func(v *Vector) { v.Exchanges[0].Request.Method = "" }, "request needs method and url"},
 		{"no_url", func(v *Vector) { v.Exchanges[0].Request.URL = "" }, "request needs method and url"},
 		{"json_and_form", func(v *Vector) {

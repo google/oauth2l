@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -42,7 +43,7 @@ const vectorClientTimeout = 200 * time.Millisecond
 
 // TestGoldenVectors runs every vector in goldenvectors: it builds the
 // credentials, calls Token once, and checks each request, the token or
-// error, and the universe domain. An impersonated_service_account vector
+// error, the universe domain and the credentials' JSON. An impersonated_service_account vector
 // also runs as "<name>/parse_and_impersonate", with the credentials built
 // the way a caller that builds the source itself would.
 func TestGoldenVectors(t *testing.T) {
@@ -56,14 +57,14 @@ func TestGoldenVectors(t *testing.T) {
 	_, keyPEM := testServiceAccountKey(t)
 	for _, v := range vectors {
 		t.Run(v.Name, func(t *testing.T) {
-			runGoldenVector(t, v, func(ctx context.Context, client *http.Client) *auth.Credentials {
+			runGoldenVector(t, v, func(ctx context.Context, client *http.Client) (*auth.Credentials, []byte) {
 				return buildVectorCredentials(ctx, t, v.Input, keyPEM, client)
 			})
 		})
 		if isImpersonatedJSONVector(t, v) {
 			t.Run(v.Name+"/parse_and_impersonate", func(t *testing.T) {
-				runGoldenVector(t, v, func(ctx context.Context, client *http.Client) *auth.Credentials {
-					return parseAndImpersonate(ctx, t, *v.Input.Config, keyPEM, client)
+				runGoldenVector(t, v, func(ctx context.Context, client *http.Client) (*auth.Credentials, []byte) {
+					return parseAndImpersonate(ctx, t, *v.Input.Config, keyPEM, client), nil
 				})
 			})
 		}
@@ -71,16 +72,21 @@ func TestGoldenVectors(t *testing.T) {
 }
 
 // buildVectorCredentials builds in as the vector says: BuildCredentials for a
-// config, or BuildCredentials and Impersonate for an impersonation.
-func buildVectorCredentials(ctx context.Context, t *testing.T, in goldenvectors.Input, keyPEM string, client *http.Client) *auth.Credentials {
+// config, or BuildCredentials and Impersonate for an impersonation. It also
+// returns what the credentials' JSON must return: Config.JSON for
+// BuildCredentials and nil for Impersonate, so callers that look at JSON
+// (for example to detect the quota project) never take impersonated
+// credentials for the source's.
+func buildVectorCredentials(ctx context.Context, t *testing.T, in goldenvectors.Input, keyPEM string, client *http.Client) (*auth.Credentials, []byte) {
 	t.Helper()
 	switch {
 	case in.Config != nil && in.Impersonation == nil:
-		creds, err := BuildCredentials(ctx, vectorConfig(t, *in.Config, keyPEM, client))
+		cfg := vectorConfig(t, *in.Config, keyPEM, client)
+		creds, err := BuildCredentials(ctx, cfg)
 		if err != nil {
 			t.Fatalf("BuildCredentials() error = %v", err)
 		}
-		return creds
+		return creds, cfg.JSON
 	case in.Impersonation != nil && in.Config == nil:
 		imp := in.Impersonation
 		src, err := BuildCredentials(ctx, vectorConfig(t, imp.Source, keyPEM, client))
@@ -99,10 +105,10 @@ func buildVectorCredentials(ctx context.Context, t *testing.T, in goldenvectors.
 		if err != nil {
 			t.Fatalf("Impersonate() error = %v", err)
 		}
-		return creds
+		return creds, nil
 	}
 	t.Fatal("vector input must set exactly one of config and impersonation")
-	return nil
+	return nil, nil
 }
 
 // isImpersonatedJSONVector reports whether v builds impersonated_service_account
@@ -123,7 +129,8 @@ func isImpersonatedJSONVector(t *testing.T, v goldenvectors.Vector) bool {
 // ParseImpersonatedServiceAccountJSON, SourceConfig, BuildCredentials and
 // Impersonate, mapping the fields as buildImpersonatedFromJSON does:
 // Config.Scopes win over the JSON's, and Endpoint stays empty, so IAM is
-// called in the source's universe.
+// called in the source's universe. Its JSON is nil, as for any Impersonate
+// result.
 func parseAndImpersonate(ctx context.Context, t *testing.T, c goldenvectors.Config, keyPEM string, client *http.Client) *auth.Credentials {
 	t.Helper()
 	cfg := vectorConfig(t, c, keyPEM, client)
@@ -152,16 +159,25 @@ func parseAndImpersonate(ctx context.Context, t *testing.T, c goldenvectors.Conf
 	return creds
 }
 
-func runGoldenVector(t *testing.T, v goldenvectors.Vector, build func(context.Context, *http.Client) *auth.Credentials) {
+// runGoldenVector runs v with the credentials from build, which also returns
+// what the credentials' JSON must return.
+func runGoldenVector(t *testing.T, v goldenvectors.Vector, build func(context.Context, *http.Client) (*auth.Credentials, []byte)) {
 	rt := &vectorTransport{t: t, exchanges: v.Exchanges}
 	client := &http.Client{Transport: rt}
+	var transportErr *goldenvectors.TransportError
 	for _, ex := range v.Exchanges {
-		if te := ex.Response.TransportError; te != nil && te.Type == goldenvectors.TransportErrorClientTimeout {
-			client.Timeout = vectorClientTimeout
+		if te := ex.Response.TransportError; te != nil {
+			transportErr = te
+			if te.Type == goldenvectors.TransportErrorClientTimeout {
+				client.Timeout = vectorClientTimeout
+			}
 		}
 	}
 	ctx := t.Context()
-	creds := build(ctx, client)
+	creds, wantJSON := build(ctx, client)
+	if got := creds.JSON(); !slices.Equal(got, wantJSON) || (got == nil) != (wantJSON == nil) {
+		t.Errorf("credentials JSON() = %q, want %q", got, wantJSON)
+	}
 
 	start := time.Now()
 	tok, err := creds.Token(ctx)
@@ -183,6 +199,9 @@ func runGoldenVector(t *testing.T, v goldenvectors.Vector, build func(context.Co
 			t.Fatalf("Token() = %v, want error %+v", tok, *want.Error)
 		}
 		checkVectorError(t, err, want.Error)
+		if transportErr != nil {
+			checkVectorTransportError(t, err, transportErr)
+		}
 	default:
 		t.Fatal("vector expected must set exactly one of token and error")
 	}
@@ -260,7 +279,7 @@ func (rt *vectorTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	case resp.BodyText != "":
 		h.Set("Content-Type", "text/plain")
 		out = resp.BodyText
-	case len(resp.Body) > 0:
+	case !isEmptyVectorJSON(resp.Body):
 		h.Set("Content-Type", "application/json")
 		out = string(resp.Body)
 	}
@@ -290,8 +309,19 @@ func vectorTransportError(req *http.Request, te *goldenvectors.TransportError) e
 		return req.Context().Err()
 	case goldenvectors.TransportErrorServerCertUntrusted:
 		return fmt.Errorf("%s: %w", te.Message, &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}})
+	case goldenvectors.TransportErrorClientCertAlert:
+		// crypto/tls uses an unexported alert type; tls.AlertError(42) has
+		// the same text.
+		return &net.OpError{Op: "remote error", Net: "tcp", Err: tls.AlertError(42)}
 	}
 	return fmt.Errorf("vectorTransport: unknown transport error type %q", te.Type)
+}
+
+// isEmptyVectorJSON reports whether b is missing, blank or null, like
+// goldenvectors' isEmptyJSON.
+func isEmptyVectorJSON(b json.RawMessage) bool {
+	s := strings.TrimSpace(string(b))
+	return s == "" || s == "null"
 }
 
 func checkVectorRequest(t *testing.T, i int, want goldenvectors.Request, req *http.Request, body []byte) {
@@ -335,7 +365,7 @@ func checkVectorRequest(t *testing.T, i int, want goldenvectors.Request, req *ht
 			t.Errorf("request %d: form has no assertion", i)
 		}
 	}
-	if len(want.JSON) > 0 {
+	if !isEmptyVectorJSON(want.JSON) {
 		var got, w any
 		if err := json.Unmarshal(body, &got); err != nil {
 			t.Errorf("request %d: body %q is not JSON: %v", i, body, err)
@@ -486,6 +516,31 @@ func checkVectorError(t *testing.T, err error, want *goldenvectors.Error) {
 	for _, ctxErr := range []error{context.DeadlineExceeded, context.Canceled} {
 		if errors.Is(err, ctxErr) {
 			t.Errorf("errors.Is(err, %v) = true, want false (err = %v)", ctxErr, err)
+		}
+	}
+}
+
+// checkVectorTransportError checks that err still carries the transport
+// error that te describes, so callers can inspect it with errors.As.
+func checkVectorTransportError(t *testing.T, err error, te *goldenvectors.TransportError) {
+	t.Helper()
+	switch te.Type {
+	case goldenvectors.TransportErrorServerCertUntrusted:
+		var verifyErr *tls.CertificateVerificationError
+		if !errors.As(err, &verifyErr) {
+			t.Errorf("errors.As(err, *tls.CertificateVerificationError) = false, want true (err = %v)", err)
+		}
+	case goldenvectors.TransportErrorClientTimeout:
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Errorf("err has no net.Error with Timeout() = true (err = %v)", err)
+		}
+	case goldenvectors.TransportErrorClientCertAlert:
+		var opErr *net.OpError
+		// Compare the text, not the type: crypto/tls's alert type is
+		// unexported.
+		if !errors.As(err, &opErr) || opErr.Op != "remote error" || opErr.Err == nil || opErr.Err.Error() != tls.AlertError(42).Error() {
+			t.Errorf("errors.As(err, *net.OpError) did not find the bad_certificate alert (err = %v)", err)
 		}
 	}
 }
