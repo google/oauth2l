@@ -36,12 +36,15 @@ RUN apk --no-cache upgrade && \
       "curl>=8.23.0-r0" \
       "nghttp2>=1.70.0-r0" \
       "nghttp2-libs>=1.70.0-r0" \
-      "openssl>=3.5.8-r0" \
-      "libcrypto3>=3.5.8-r0" \
-      "libssl3>=3.5.8-r0" \
+      "openssl>=3.5.10-r0" \
+      "libcrypto3>=3.5.10-r0" \
+      "libssl3>=3.5.10-r0" \
       "zlib>=1.4-r0" \
       "brotli-libs>=1.2.1-r0" \
-      "musl>=1.2.6-r3" && \
+      "musl>=1.2.6-r3" \
+      "busybox>=1.37.0-r32" \
+      "busybox-binsh>=1.37.0-r32" \
+      "ssl_client>=1.37.0-r32" && \
     update-ca-certificates
 
 COPY --from=builder /src/build/linux_amd64/oauth2l /bin/oauth2l
