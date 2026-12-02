@@ -707,9 +707,8 @@ func TestSmoke_MTLSAndClientCertRefusal(t *testing.T) {
 		}
 	})
 
-	// Optional live mTLS smoke check against oauth2.mtls.googleapis.com/token.
-	// Swap tls.LoadX509KeyPair for ecpclient.Cred when testing against a live
-	// Enterprise Certificate Proxy signer.
+	// Optional live mTLS smoke check against oauth2.mtls.googleapis.com/token
+	// with a PEM client certificate.
 	t.Run("live_mtls_token_endpoint", func(t *testing.T) {
 		rawJSON := readEnvFileOrSkip(t, "OAUTH2LIB_SMOKE_MTLS_USER_JSON")
 		certPath := strings.TrimSpace(os.Getenv("OAUTH2LIB_SMOKE_MTLS_CERT_PEM"))
@@ -721,7 +720,7 @@ func TestSmoke_MTLSAndClientCertRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("tls.LoadX509KeyPair() failed: %v", err)
 		}
-		tr := newSmokeTransport(t)
+		tr := newPlainSmokeTransport(t)
 		tr.TLSClientConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
