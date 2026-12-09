@@ -191,25 +191,26 @@ const (
 // user and service account) or endpoint (for impersonation), all with
 // client.
 var redirectProviders = []struct {
-	name string
-	ok   string
-	new  func(t *testing.T, base string, client *http.Client) auth.TokenProvider
+	name    string
+	ok      string
+	bodyHas string // a part of the original request body
+	new     func(t *testing.T, base string, client *http.Client) auth.TokenProvider
 }{
-	{"authorized_user", oauthOK, func(t *testing.T, base string, client *http.Client) auth.TokenProvider {
+	{"authorized_user", oauthOK, "refresh_token=refresh-1", func(t *testing.T, base string, client *http.Client) auth.TokenProvider {
 		p, err := newUserTokenProvider(&Config{JSON: userJSON(t, map[string]any{"token_uri": base + "/token"}), Client: client})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return p
 	}},
-	{"service_account 2LO", oauthOK, func(t *testing.T, base string, client *http.Client) auth.TokenProvider {
+	{"service_account 2LO", oauthOK, "assertion=", func(t *testing.T, base string, client *http.Client) auth.TokenProvider {
 		p, err := newServiceAccountTokenProvider(&Config{JSON: saJSON(t, map[string]any{"token_uri": base + "/token"}), Client: client})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return p
 	}},
-	{"impersonation", iamOK, func(t *testing.T, base string, client *http.Client) auth.TokenProvider {
+	{"impersonation", iamOK, `"lifetime":"3600s"`, func(t *testing.T, base string, client *http.Client) auth.TokenProvider {
 		source, _ := newSource("")
 		p, err := newImpersonatedTokenProvider(context.Background(), &ImpersonationConfig{
 			Source:   source,
@@ -238,13 +239,7 @@ func TestTokenDoesNotFollowCrossOriginRedirect(t *testing.T) {
 				if err == nil {
 					t.Fatalf("Token() = %v, want an error", tok)
 				}
-				var re *RefreshError
-				if !errors.As(err, &re) || re.StatusCode != code {
-					t.Errorf("Token() error = %#v, want a *RefreshError with StatusCode %d", err, code)
-				}
-				if n := target.hits.Load(); n != 0 {
-					t.Errorf("redirect target got %d requests, want 0", n)
-				}
+				checkBlockedRedirect(t, err, code, target)
 				if client.CheckRedirect != nil {
 					t.Error("Config.Client.CheckRedirect was modified")
 				}
@@ -288,13 +283,79 @@ func TestTokenFollowsSameOriginRedirect(t *testing.T) {
 				if tok.Value != "good" {
 					t.Errorf("Token().Value = %q, want %q", tok.Value, "good")
 				}
-				if body == "" {
-					t.Error("the redirected request had no body")
+				if !strings.Contains(body, pr.bodyHas) {
+					t.Errorf("redirected request body = %q, want the original body (containing %q)", body, pr.bodyHas)
 				}
 				if calls != 1 {
 					t.Errorf("caller CheckRedirect called %d times, want 1", calls)
 				}
 			})
 		}
+	}
+}
+
+// checkBlockedRedirect checks that err reports a redirect with status code
+// that was not followed: target got no request, and err is a non-transient
+// *RefreshError (so callers don't retry it) with that status.
+func checkBlockedRedirect(t *testing.T, err error, code int, target *redirectTarget) {
+	t.Helper()
+	var re *RefreshError
+	if !errors.As(err, &re) || re.StatusCode != code {
+		t.Errorf("Token() error = %#v, want a *RefreshError with StatusCode %d", err, code)
+	} else if re.Kind != KindUnknown {
+		t.Errorf("RefreshError.Kind = %v, want KindUnknown", re.Kind)
+	}
+	if errors.Is(err, ErrTransient) {
+		t.Errorf("Token() error = %v, should not match ErrTransient", err)
+	}
+	if n := target.hits.Load(); n != 0 {
+		t.Errorf("redirect target got %d requests, want 0", n)
+	}
+}
+
+// TestPublicAPIDoesNotFollowCrossOriginRedirect covers the exported entry
+// points, including an impersonated_service_account whose source refresh is
+// redirected (its client reaches the source through SourceConfig).
+func TestPublicAPIDoesNotFollowCrossOriginRedirect(t *testing.T) {
+	tests := []struct {
+		name  string
+		ok    string
+		creds func(t *testing.T, base string, client *http.Client) (*auth.Credentials, error)
+	}{
+		{"BuildCredentials authorized_user", oauthOK, func(t *testing.T, base string, client *http.Client) (*auth.Credentials, error) {
+			return BuildCredentials(t.Context(), &Config{JSON: userJSON(t, map[string]any{"token_uri": base + "/token"}), Client: client})
+		}},
+		{"BuildCredentials service_account", oauthOK, func(t *testing.T, base string, client *http.Client) (*auth.Credentials, error) {
+			return BuildCredentials(t.Context(), &Config{JSON: saJSON(t, map[string]any{"token_uri": base + "/token"}), Client: client})
+		}},
+		{"BuildCredentials impersonated_service_account source", oauthOK, func(t *testing.T, base string, client *http.Client) (*auth.Credentials, error) {
+			src := userJSON(t, map[string]any{"token_uri": base + "/token"})
+			return BuildCredentials(t.Context(), &Config{JSON: impersonatedJSON(t, src, nil), Scopes: []string{"s1"}, Client: client})
+		}},
+		{"Impersonate", iamOK, func(t *testing.T, base string, client *http.Client) (*auth.Credentials, error) {
+			source, _ := newSource("")
+			return Impersonate(t.Context(), &ImpersonationConfig{
+				Source: source, Target: testTarget, Scopes: []string{"s1"}, Endpoint: base + "/", Client: client,
+			})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			target := newRedirectTarget(t)
+			srv := newRedirectingServer(t, http.StatusTemporaryRedirect, target.URL+"/token", tt.ok, nil)
+			client := &http.Client{}
+			creds, err := tt.creds(t, srv.URL, client)
+			if err != nil {
+				t.Fatalf("building credentials: %v", err)
+			}
+			tok, err := creds.Token(t.Context())
+			if err == nil {
+				t.Fatalf("Token() = %v, want an error", tok)
+			}
+			checkBlockedRedirect(t, err, http.StatusTemporaryRedirect, target)
+			if client.CheckRedirect != nil {
+				t.Error("Config.Client.CheckRedirect was modified")
+			}
+		})
 	}
 }
