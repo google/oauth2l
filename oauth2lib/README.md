@@ -34,7 +34,8 @@ token revocation.
   environment variables.
 - Every request uses the `*http.Client` the caller passes in, never
   `http.DefaultClient`. Redirects to a different scheme or host are not
-  followed, so request bodies with secrets are never resent elsewhere.
+  followed, whatever the client's `CheckRedirect` allows, so credentials in
+  request bodies or `Authorization` headers are never resent elsewhere.
 - It is headless (no prompts, terminal I/O, browser or subprocesses), starts no
   background goroutines, and is safe for concurrent use.
 - Refresh tokens, client secrets, RAPTs and access tokens are never logged or

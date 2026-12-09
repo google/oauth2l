@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,6 +58,7 @@ func TestRedirectGuardPolicy(t *testing.T) {
 		{"https to http, same host", "https://oauth2.example.com/token", "http://oauth2.example.com/token", http.ErrUseLastResponse},
 		{"http to https, same host", "http://127.0.0.1:8080/token", "https://127.0.0.1:8080/token", http.ErrUseLastResponse},
 		{"other port", "https://oauth2.example.com/token", "https://oauth2.example.com:8443/token", http.ErrUseLastResponse},
+		// Stricter than RFC 6454 on purpose; see redirectGuard.
 		{"explicit default port", "https://oauth2.example.com/token", "https://oauth2.example.com:443/token", http.ErrUseLastResponse},
 		// strings.EqualFold would treat the Kelvin sign (U+212A) as "k".
 		{"Unicode case folding", "https://k.example.com/token", "https://\u212a.example.com/token", http.ErrUseLastResponse},
@@ -139,19 +141,32 @@ func TestRedirectGuardDoesNotModifyClient(t *testing.T) {
 	}
 }
 
-// redirectTarget counts the requests it gets. It stands in for a host that a
-// token request must never reach.
+// redirectTarget counts the requests it gets and records the Authorization
+// header and body of the last one. It stands in for a host that a token
+// request must never reach.
 type redirectTarget struct {
 	*httptest.Server
 	hits atomic.Int32
+
+	mu         sync.Mutex
+	auth, body string
+}
+
+func (rt *redirectTarget) last() (auth, body string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.auth, rt.body
 }
 
 func newRedirectTarget(t *testing.T) *redirectTarget {
 	t.Helper()
 	rt := &redirectTarget{}
 	rt.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		rt.mu.Lock()
+		rt.auth, rt.body = r.Header.Get("Authorization"), string(b)
+		rt.mu.Unlock()
 		rt.hits.Add(1)
-		io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"access_token":"stolen","expires_in":3600,"accessToken":"stolen","expireTime":"2099-01-01T00:00:00Z"}`)
 	}))
@@ -226,9 +241,21 @@ var redirectProviders = []struct {
 	}},
 }
 
+// allRedirectCodes are the codes net/http follows. 307 and 308 replay a POST
+// with its body; 301, 302 and 303 turn a POST into a GET without a body but
+// still copy the Authorization header to the same hostname or a subdomain.
+var allRedirectCodes = []int{
+	http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+	http.StatusTemporaryRedirect, http.StatusPermanentRedirect,
+}
+
+// The redirect target is another httptest server on 127.0.0.1, a different
+// port but the same hostname, so an unguarded client would send it the
+// impersonation Authorization header for every code, as
+// TestPlainClientFollowsCrossOriginRedirect shows.
 func TestTokenDoesNotFollowCrossOriginRedirect(t *testing.T) {
 	for _, pr := range redirectProviders {
-		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, code := range allRedirectCodes {
 			t.Run(pr.name+"/"+http.StatusText(code), func(t *testing.T) {
 				target := newRedirectTarget(t)
 				srv := newRedirectingServer(t, code, target.URL+"/token", pr.ok, nil)
@@ -248,18 +275,42 @@ func TestTokenDoesNotFollowCrossOriginRedirect(t *testing.T) {
 	}
 }
 
-func TestTokenUnguardedClientWouldLeak(t *testing.T) {
-	// Documents why the guard exists: net/http on its own replays the POST
-	// body to the other host.
-	target := newRedirectTarget(t)
-	srv := newRedirectingServer(t, http.StatusTemporaryRedirect, target.URL+"/token", oauthOK, nil)
-	resp, err := (&http.Client{}).Post(srv.URL+"/token", "application/x-www-form-urlencoded", strings.NewReader("refresh_token=secret"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if n := target.hits.Load(); n != 1 {
-		t.Fatalf("unguarded client: redirect target got %d requests, want 1", n)
+// TestPlainClientFollowsCrossOriginRedirect documents why the guard exists:
+// without it, net/http sends the request to the other host, with the
+// Authorization header for every code and with the body for 307 and 308.
+// The Authorization check skips rather than fails if a later Go release
+// stops forwarding the header here, since that only makes the guard less
+// needed and the guard tests don't depend on it.
+func TestPlainClientFollowsCrossOriginRedirect(t *testing.T) {
+	for _, code := range allRedirectCodes {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			target := newRedirectTarget(t)
+			srv := newRedirectingServer(t, code, target.URL+"/token", oauthOK, nil)
+			req, err := http.NewRequest(http.MethodPost, srv.URL+"/token", strings.NewReader("refresh_token=secret"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer source-token")
+			resp, err := (&http.Client{}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if n := target.hits.Load(); n != 1 {
+				t.Fatalf("plain client: redirect target got %d requests, want 1", n)
+			}
+			auth, body := target.last()
+			wantBody := ""
+			if code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect {
+				wantBody = "refresh_token=secret"
+			}
+			if body != wantBody {
+				t.Errorf("plain client: redirect target got body %q, want %q", body, wantBody)
+			}
+			if auth != "Bearer source-token" {
+				t.Skipf("net/http no longer forwards Authorization on a %d to the same hostname on another port (got %q); this part of the baseline no longer applies", code, auth)
+			}
+		})
 	}
 }
 

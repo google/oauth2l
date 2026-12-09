@@ -57,10 +57,11 @@ type Config struct {
 	// universe_domain when the file has no top-level universe_domain either.
 	UniverseDomain string
 	// Client is used for every network call. It must not add its own
-	// Authorization header. A redirect to a different scheme or host is not
-	// followed, because it would resend the request body with its secrets;
-	// Token returns it as a *RefreshError instead. Client itself is not
-	// modified.
+	// Authorization header. A redirect to a different scheme or host is never
+	// followed, because it could resend credentials; Token returns it as a
+	// *RefreshError instead, whatever Client.CheckRedirect allows.
+	// Client.CheckRedirect still applies to other redirects. Client itself is
+	// not modified.
 	Client *http.Client
 	// RAPT returns the latest reauth proof token before each user refresh.
 	// ("", nil) omits rapt, (t, nil) sends rapt=t, and an error stops Token

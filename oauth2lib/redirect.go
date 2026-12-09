@@ -25,15 +25,30 @@ import (
 const maxRedirects = 10
 
 // redirectGuard returns a shallow copy of c that never follows a redirect to
-// a different scheme or host than the original request's. net/http replays
-// the body of a POST on a 307 or 308 redirect, and token requests carry
-// secrets in the body (refresh_token, client_secret, rapt, the JWT
-// assertion), so following such a redirect could send them to another origin
-// or over plain HTTP. The redirect response is returned instead, and Token
-// reports it as a *RefreshError with its status code.
+// a different scheme or host than the original request's, whatever the
+// status code. Token requests carry credentials, and net/http would resend
+// them on such a redirect:
 //
-// Other redirects are left to c.CheckRedirect, or to net/http's limit of 10
-// redirects when it is nil. c itself is not modified.
+//   - the body (refresh_token, client_secret, rapt, the JWT assertion) on a
+//     307 or 308, which replays the POST;
+//   - the Authorization header (the impersonation source token) on any
+//     redirect, including 301, 302 and 303, when the new host has the same
+//     hostname or is a subdomain, even if the scheme changes from https to
+//     http or the port differs.
+//
+// The redirect response is returned instead, and Token reports it as a
+// *RefreshError with its status code.
+//
+// Hosts are compared as written in the URL, including any port, so
+// "example.com" and "example.com:443" count as different. That is stricter
+// than the same-origin rule of RFC 6454, on purpose: it fails closed, and
+// Google's token and IAM endpoints aren't expected to redirect.
+//
+// The check runs before c.CheckRedirect, so a caller's policy cannot allow a
+// redirect to another scheme or host, and the redirect response is returned
+// instead of any error the caller's policy would give. Other redirects are
+// left to c.CheckRedirect, or to net/http's limit of 10 redirects when it is
+// nil. c itself is not modified.
 func redirectGuard(c *http.Client) *http.Client {
 	cc := *c
 	next := c.CheckRedirect
