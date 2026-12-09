@@ -118,7 +118,7 @@ func newUserTokenProvider(cfg *Config) (*userTokenProvider, error) {
 		return nil, err
 	}
 	return &userTokenProvider{
-		client:       cfg.Client,
+		client:       redirectGuard(cfg.Client),
 		tokenURL:     tokenURL,
 		clientID:     f.ClientID,
 		clientSecret: f.ClientSecret,

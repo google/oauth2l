@@ -38,7 +38,8 @@
 //     held between calls, and no retries are made.
 //   - gcloud properties, Application Default Credentials and Google
 //     environment variables are never read.
-//   - Every request uses the *http.Client the caller passes in.
+//   - Every request uses the *http.Client the caller passes in. Redirects to
+//     a different scheme or host are not followed.
 //   - The package is headless (no prompts, terminal I/O, browser or
 //     subprocesses), starts no background goroutines, and is safe for
 //     concurrent use.
