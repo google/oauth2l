@@ -75,8 +75,8 @@ func TestRedirectGuardPolicy(t *testing.T) {
 }
 
 func TestRedirectGuardComparesWithFirstRequest(t *testing.T) {
-	// Each hop is compared with the original request (via[0]), so a
-	// same-origin hop followed by a hop to another origin is still blocked.
+	// A same-origin hop followed by a hop to another origin is still
+	// blocked.
 	c := redirectGuard(&http.Client{})
 	via := []*http.Request{
 		redirectReq(t, "https://oauth2.example.com/token"),
@@ -88,41 +88,53 @@ func TestRedirectGuardComparesWithFirstRequest(t *testing.T) {
 }
 
 func TestRedirectGuardDefaultLimit(t *testing.T) {
+	// net/http's default limit; written out so a change to maxRedirects
+	// fails here.
+	const limit = 10
 	c := redirectGuard(&http.Client{})
-	via := make([]*http.Request, maxRedirects)
+	via := make([]*http.Request, limit)
 	for i := range via {
 		via[i] = redirectReq(t, "https://oauth2.example.com/token")
 	}
 	next := redirectReq(t, "https://oauth2.example.com/token")
-	if err := c.CheckRedirect(next, via[:maxRedirects-1]); err != nil {
-		t.Errorf("CheckRedirect() after %d redirects = %v, want nil", maxRedirects-1, err)
+	if err := c.CheckRedirect(next, via[:limit-1]); err != nil {
+		t.Errorf("CheckRedirect() after %d redirects = %v, want nil", limit-1, err)
 	}
 	if err := c.CheckRedirect(next, via); err == nil {
-		t.Errorf("CheckRedirect() after %d redirects = nil, want an error", maxRedirects)
+		t.Errorf("CheckRedirect() after %d redirects = nil, want an error", limit)
 	}
 }
 
-func TestRedirectGuardChainsCallerPolicy(t *testing.T) {
+func TestRedirectGuardSameOriginUsesCallerPolicy(t *testing.T) {
 	callerErr := errors.New("caller says no")
 	var calls int
-	caller := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	c := redirectGuard(&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		calls++
 		return callerErr
-	}}
-	c := redirectGuard(caller)
+	}})
 	via := []*http.Request{redirectReq(t, "https://oauth2.example.com/token")}
-
-	// Same origin: the caller's policy decides.
 	if got := c.CheckRedirect(redirectReq(t, "https://oauth2.example.com/v1/token"), via); got != callerErr {
-		t.Errorf("same-origin CheckRedirect() = %v, want the caller's error", got)
-	}
-	// Other origin: blocked before the caller's policy runs, so a caller
-	// that allows every redirect can't re-enable it.
-	if got := c.CheckRedirect(redirectReq(t, "https://evil.example.net/token"), via); got != http.ErrUseLastResponse {
-		t.Errorf("cross-origin CheckRedirect() = %v, want http.ErrUseLastResponse", got)
+		t.Errorf("same-origin CheckRedirect() = %v, want the caller's error %v", got, callerErr)
 	}
 	if calls != 1 {
 		t.Errorf("caller CheckRedirect called %d times, want 1", calls)
+	}
+}
+
+func TestRedirectGuardCrossOriginIgnoresCallerPolicy(t *testing.T) {
+	// The caller allows every redirect, but a cross-origin one is blocked
+	// before the caller's policy runs.
+	var calls int
+	c := redirectGuard(&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		calls++
+		return nil
+	}})
+	via := []*http.Request{redirectReq(t, "https://oauth2.example.com/token")}
+	if got := c.CheckRedirect(redirectReq(t, "https://evil.example.net/token"), via); got != http.ErrUseLastResponse {
+		t.Errorf("cross-origin CheckRedirect() = %v, want http.ErrUseLastResponse", got)
+	}
+	if calls != 0 {
+		t.Errorf("caller CheckRedirect called %d times, want 0", calls)
 	}
 }
 
@@ -296,16 +308,22 @@ func TestPlainClientFollowsCrossOriginRedirect(t *testing.T) {
 				t.Fatal(err)
 			}
 			resp.Body.Close()
-			if n := target.hits.Load(); n != 1 {
+			switch n := target.hits.Load(); n {
+			case 0:
+				t.Skipf("net/http no longer follows a %d to the same hostname on another port; the baseline no longer applies", code)
+			case 1:
+			default:
 				t.Fatalf("plain client: redirect target got %d requests, want 1", n)
 			}
 			auth, body := target.last()
-			wantBody := ""
-			if code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect {
-				wantBody = "refresh_token=secret"
-			}
-			if body != wantBody {
-				t.Errorf("plain client: redirect target got body %q, want %q", body, wantBody)
+			replays := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
+			switch {
+			case replays && body == "":
+				t.Skipf("net/http no longer resends the body on a %d; this part of the baseline no longer applies", code)
+			case replays && body != "refresh_token=secret":
+				t.Errorf("plain client: redirect target got body %q, want %q", body, "refresh_token=secret")
+			case !replays && body != "":
+				t.Errorf("plain client: redirect target got body %q on a %d, want none", body, code)
 			}
 			if auth != "Bearer source-token" {
 				t.Skipf("net/http no longer forwards Authorization on a %d to the same hostname on another port (got %q); this part of the baseline no longer applies", code, auth)
@@ -342,6 +360,108 @@ func TestTokenFollowsSameOriginRedirect(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// newRedirectChain serves routes: a request for a path in routes is
+// redirected with that route's code and Location; any other path gets ok as
+// a JSON 200. Every request's path is recorded in *paths.
+func newRedirectChain(t *testing.T, routes map[string]redirectRoute, ok string, paths *[]string) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		*paths = append(*paths, r.URL.Path)
+		mu.Unlock()
+		if rt, found := routes[r.URL.Path]; found {
+			w.Header().Set("Location", rt.to)
+			w.WriteHeader(rt.code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, ok)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+type redirectRoute struct {
+	code int
+	to   string
+}
+
+// A client with no CheckRedirect still follows same-origin redirects.
+func TestTokenFollowsSameOriginRedirectWithDefaultPolicy(t *testing.T) {
+	for _, pr := range redirectProviders {
+		t.Run(pr.name, func(t *testing.T) {
+			var body string
+			srv := newRedirectingServer(t, http.StatusTemporaryRedirect, "/moved", pr.ok, &body)
+			p := pr.new(t, srv.URL, &http.Client{})
+
+			tok, err := p.Token(t.Context())
+			if err != nil {
+				t.Fatalf("Token() error = %v", err)
+			}
+			if tok.Value != "good" {
+				t.Errorf("Token().Value = %q, want %q", tok.Value, "good")
+			}
+			if !strings.Contains(body, pr.bodyHas) {
+				t.Errorf("redirected request body = %q, want the original body (containing %q)", body, pr.bodyHas)
+			}
+		})
+	}
+}
+
+// A client with no CheckRedirect stops a same-origin redirect loop after 10
+// redirects, as net/http does by default.
+func TestTokenStopsSameOriginRedirectLoop(t *testing.T) {
+	for _, pr := range redirectProviders {
+		t.Run(pr.name, func(t *testing.T) {
+			var paths []string
+			routes := map[string]redirectRoute{}
+			for _, path := range []string{"/token", "/v1/projects/-/serviceAccounts/" + testTarget + ":generateAccessToken"} {
+				routes[path] = redirectRoute{http.StatusTemporaryRedirect, path}
+			}
+			srv := newRedirectChain(t, routes, pr.ok, &paths)
+			p := pr.new(t, srv.URL, &http.Client{})
+
+			if tok, err := p.Token(t.Context()); err == nil {
+				t.Fatalf("Token() = %v, want an error", tok)
+			}
+			// The original request plus 9 followed redirects.
+			if got, want := len(paths), 10; got != want {
+				t.Errorf("server got %d requests (%v), want %d", got, paths, want)
+			}
+		})
+	}
+}
+
+// A same-origin hop followed by a cross-origin hop is blocked at the second
+// hop, through Token.
+func TestTokenDoesNotFollowCrossOriginRedirectAfterSameOriginHop(t *testing.T) {
+	for _, pr := range redirectProviders {
+		t.Run(pr.name, func(t *testing.T) {
+			target := newRedirectTarget(t)
+			var paths []string
+			routes := map[string]redirectRoute{
+				"/moved": {http.StatusTemporaryRedirect, target.URL + "/token"},
+			}
+			for _, path := range []string{"/token", "/v1/projects/-/serviceAccounts/" + testTarget + ":generateAccessToken"} {
+				routes[path] = redirectRoute{http.StatusTemporaryRedirect, "/moved"}
+			}
+			srv := newRedirectChain(t, routes, pr.ok, &paths)
+			p := pr.new(t, srv.URL, &http.Client{})
+
+			tok, err := p.Token(t.Context())
+			if err == nil {
+				t.Fatalf("Token() = %v, want an error", tok)
+			}
+			checkBlockedRedirect(t, err, http.StatusTemporaryRedirect, target)
+			if len(paths) != 2 || paths[1] != "/moved" {
+				t.Errorf("server got requests for %v, want the token path then /moved", paths)
+			}
+		})
 	}
 }
 
