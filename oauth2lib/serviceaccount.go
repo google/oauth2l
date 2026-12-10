@@ -163,7 +163,7 @@ func newServiceAccountTokenProvider(cfg *Config) (*serviceAccountTokenProvider, 
 		PrivateKeyID: f.PrivateKeyID,
 		Scopes:       scopes,
 		TokenURL:     p.tokenURL,
-		Client:       tagTransportErrors(cfg.Client),
+		Client:       tagTransportErrors(redirectGuard(cfg.Client)),
 		Logger:       discardLogger,
 	})
 	if err != nil {
@@ -334,7 +334,7 @@ func (e *transportError) Unwrap() error { return e.err }
 // go/auth reads the body after http.Client.Do returns, so body-read errors
 // reach classify2LOError unwrapped, and they need not be net.Errors (an HTTP/2
 // stream reset, for example). The copy keeps c's transport, timeout, cookie
-// jar and redirect policy.
+// jar and redirect policy, so callers apply redirectGuard first.
 func tagTransportErrors(c *http.Client) *http.Client {
 	cc := *c
 	base := c.Transport

@@ -33,7 +33,9 @@ token revocation.
 - It never reads gcloud properties, Application Default Credentials or Google
   environment variables.
 - Every request uses the `*http.Client` the caller passes in, never
-  `http.DefaultClient`.
+  `http.DefaultClient`. Redirects to a different scheme or host are not
+  followed, whatever the client's `CheckRedirect` allows, so credentials in
+  request bodies or `Authorization` headers are never resent elsewhere.
 - It is headless (no prompts, terminal I/O, browser or subprocesses), starts no
   background goroutines, and is safe for concurrent use.
 - Refresh tokens, client secrets, RAPTs and access tokens are never logged or

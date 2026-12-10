@@ -90,7 +90,11 @@ type ImpersonationConfig struct {
 	// the source's universe when the endpoint is the default one.
 	Endpoint string
 	// Client is used for every IAM call. It must not add its own
-	// Authorization header.
+	// Authorization header. A redirect to a different scheme or host is never
+	// followed, because it could resend the source token; Token returns it as
+	// a *RefreshError instead, whatever Client.CheckRedirect allows.
+	// Client.CheckRedirect still applies to other redirects. Client itself is
+	// not modified.
 	Client *http.Client
 	// Logger receives debug logs. Nil discards them.
 	Logger *slog.Logger
@@ -239,7 +243,7 @@ func newImpersonatedTokenProvider(ctx context.Context, cfg *ImpersonationConfig)
 	}
 	return &impersonatedTokenProvider{
 		source:         cfg.Source,
-		client:         cfg.Client,
+		client:         redirectGuard(cfg.Client),
 		url:            endpoint + "v1/projects/-/serviceAccounts/" + url.PathEscape(target) + ":generateAccessToken",
 		body:           body,
 		universeDomain: universe,
