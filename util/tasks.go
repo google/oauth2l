@@ -207,7 +207,13 @@ func fetchToken(ctx context.Context, settings *Settings, taskSettings *TaskSetti
 				return nil
 			}
 		}
-		if settings.ServiceAccount != "" {
+		if settings.ServiceAccount != "" && settings.IdToken {
+			token, err = GenerateServiceAccountIDToken(ctx, token.Value, settings.ServiceAccount, settings.Audience)
+			if err != nil {
+				fmt.Println(err)
+				return nil
+			}
+		} else if settings.ServiceAccount != "" {
 			token, err = GenerateServiceAccountAuthToken(ctx, token.Value, settings.ServiceAccount, settings.Scope)
 			if err != nil {
 				fmt.Println(err)
@@ -226,6 +232,15 @@ func fetchToken(ctx context.Context, settings *Settings, taskSettings *TaskSetti
 			fmt.Println(err)
 			return nil
 		}
+	}
+	// Use the ID token in place of the access token if requested.
+	if settings.IdToken {
+		idToken := tokenMetadataString(token, "id_token")
+		if idToken == "" {
+			fmt.Println("No ID token returned. Make sure the openid scope is granted.")
+			return nil
+		}
+		token.Value = idToken
 	}
 	return token
 }

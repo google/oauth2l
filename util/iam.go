@@ -15,6 +15,7 @@
 package util
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,12 +28,18 @@ import (
 
 	"cloud.google.com/go/auth"
 	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/jws"
 )
 
 // IamServiceAccountAccessTokenURL is used for generating accesss token for a Service Account.
 const IamServiceAccountAccessTokenURL = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken"
 
 var iamAccessTokenURL = IamServiceAccountAccessTokenURL
+
+// IamServiceAccountIDTokenURL is used for generating ID token for a Service Account.
+const IamServiceAccountIDTokenURL = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateIdToken"
+
+var iamIDTokenURL = IamServiceAccountIDTokenURL
 
 // iamTokenJSON is the struct representing the HTTP response from IAM
 type iamTokenJSON struct {
@@ -106,4 +113,59 @@ func GenerateServiceAccountAccessToken(accessToken string, serviceAccount string
 		Expiry:      token.Expiry,
 	}
 	return t.WithExtra(token.Metadata), nil
+}
+
+// GenerateServiceAccountIDToken generates a Google-signed ID token for a Service Account
+// with the given audience, using a User access token approved for at least one of the
+// following scopes:
+// * https://www.googleapis.com/auth/iam
+// * https://www.googleapis.com/auth/cloud-platform
+// The ID token is returned as the token value, and also in the "id_token" metadata.
+func GenerateServiceAccountIDToken(ctx context.Context, accessToken string, serviceAccount string, audience string) (*auth.Token, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqBody, err := json.Marshal(map[string]any{"audience": audience, "includeEmail": true})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf(iamIDTokenURL, serviceAccount), bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	client := http.DefaultClient
+	if c, ok := ctx.Value(oauth2.HTTPClient).(*http.Client); ok && c != nil {
+		client = c
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("oauth2l: IAM ID token generation failed: %v", err)
+	}
+	if code := resp.StatusCode; code < 200 || code > 299 {
+		return nil, errors.New(string(body))
+	}
+
+	var res struct {
+		Token string `json:"token"`
+	}
+	if err = json.Unmarshal(body, &res); err != nil {
+		return nil, err
+	}
+	claims, err := jws.Decode(res.Token)
+	if err != nil {
+		return nil, fmt.Errorf("oauth2l: failed to decode ID token: %v", err)
+	}
+	return &auth.Token{
+		Value:    res.Token,
+		Type:     "Bearer",
+		Expiry:   time.Unix(claims.Exp, 0),
+		Metadata: map[string]any{"id_token": res.Token},
+	}, nil
 }
