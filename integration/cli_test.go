@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net/http"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -127,6 +129,81 @@ func runTestScenariosWithInput(t *testing.T, tests []testCase, input *os.File) {
 // Used for processing test output before comparing to golden files.
 type processOutput func(string) string
 
+// stdStream identifies an output stream (stdout or stderr).
+type stdStream int
+
+const (
+	stdout stdStream = 1 // start at 1 so the default (0) differs from both
+	stderr stdStream = 2
+)
+
+func (stream stdStream) prefix() string {
+	switch stream {
+	case stdout:
+		return "|o|"
+	case stderr:
+		return "|e|"
+	}
+	panic("unexpected stdStream value!")
+}
+
+// an outputChunk records an uninterrupted chunk of text received by one stream.
+type outputChunk struct {
+	dest stdStream
+	text string
+}
+
+// taggedOutputRecorder records the order in which chunks of text were written to stdout and stderr.
+type taggedOutputRecorder struct {
+	mutex   sync.Mutex
+	curDest stdStream
+	curText strings.Builder
+	chunks  []*outputChunk
+}
+
+func (rec *taggedOutputRecorder) writeTo(dest stdStream, data []byte) (int, error) {
+	rec.mutex.Lock()
+	defer rec.mutex.Unlock()
+
+	if dest != rec.curDest {
+		rec.flush()
+		rec.curDest = dest
+	}
+	return rec.curText.Write(data)
+}
+
+func (rec *taggedOutputRecorder) flush() {
+	if rec.curText.Len() > 0 {
+		finishedChunk := outputChunk{dest: rec.curDest, text: rec.curText.String()}
+		rec.chunks = append(rec.chunks, &finishedChunk)
+		rec.curText.Reset()
+	}
+}
+
+// combinedWithPrefixes combines each chunk of output with a prefix for the stream it was written to.
+func (rec *taggedOutputRecorder) combinedWithPrefixes(pfx func(stdStream) string) string {
+	var output strings.Builder
+	for _, chunk := range rec.chunks {
+		output.WriteString(pfx(chunk.dest))
+		output.WriteString(chunk.text)
+	}
+	return output.String()
+}
+
+func (rec *taggedOutputRecorder) writerFor(dest stdStream) io.Writer {
+	return &taggedOutputWriter{rec: rec, dest: dest}
+}
+
+// taggedOutputWriter is the io.Writer for a single stream (stdout or stderr).
+type taggedOutputWriter struct {
+	rec  *taggedOutputRecorder
+	dest stdStream
+}
+
+func (writer *taggedOutputWriter) Write(data []byte) (int, error) {
+	return writer.rec.writeTo(writer.dest, data)
+}
+
 // Used for additional logic before executing oauth2l's command.
 type preCommandLogic func(tc *testCase) error
 
@@ -154,22 +231,30 @@ func runTestScenariosWithAdvancedLogic(t *testing.T, tests []testCase, input *os
 				cmd.Stdin = input
 			}
 
-			// exec.Command and gathering output
-			output, err := cmd.CombinedOutput()
+			// gather output, recording which stream each chunk was written to.
+			tagged := &taggedOutputRecorder{}
+			cmd.Stdout = tagged.writerFor(stdout)
+			cmd.Stderr = tagged.writerFor(stderr)
+			err := cmd.Run()
+			tagged.flush()
 
 			// Processing logic after exec. Command
 			if postCmdLogic != nil {
 				postCmdLogic()
 			}
+
+			output := tagged.combinedWithPrefixes(func(_ stdStream) string { return "" })
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("%s\nexpected (err != nil) to be %v, but got %v. err: %v", output, tc.wantErr, err != nil, err)
 			}
-			actual := string(output)
 
 			if processOutput != nil {
-				actual = processOutput(actual)
+				for _, chunk := range tagged.chunks {
+					chunk.text = processOutput(chunk.text)
+				}
 			}
 
+			actual := tagged.combinedWithPrefixes(stdStream.prefix)
 			golden := newGoldenFile(t, tc.golden)
 
 			if *update {
