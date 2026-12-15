@@ -1238,3 +1238,39 @@ func TestImpersonatedServiceAccountSplitPathMatchesBuildCredentials(t *testing.T
 		t.Errorf("split path: requests went to %v, want %v", rt2.hosts, want)
 	}
 }
+
+// TestImpersonateScrubsEchoedSourceToken checks that the source access token
+// doesn't appear in an IAM error, even if it doesn't look like a Google token.
+func TestImpersonateScrubsEchoedSourceToken(t *testing.T) {
+	const srcToken = "src-token" // what typedSource returns
+	tests := []struct {
+		name string
+		resp fakeResponse
+	}{
+		{name: "bare", resp: fakeResponse{status: 403, body: fmt.Sprintf(`{"error":{"code":403,"message":%q,"status":"PERMISSION_DENIED"}}`, "denied for "+srcToken)}},
+		{name: "header", resp: fakeResponse{status: 401, body: fmt.Sprintf(`{"error":{"code":401,"message":%q,"status":"UNAUTHENTICATED"}}`, "bad header Authorization: Bearer "+srcToken)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newFakeIAM(t, tt.resp)
+			source := auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: typedSource{}})
+			creds, err := Impersonate(t.Context(), testImpersonationConfig(srv, source))
+			if err != nil {
+				t.Fatalf("Impersonate() error = %v", err)
+			}
+			_, err = creds.Token(t.Context())
+			var re *RefreshError
+			if !errors.As(err, &re) {
+				t.Fatalf("Token() error = %v, want a *RefreshError", err)
+			}
+			for where, out := range map[string]string{"Error()": err.Error(), "%#v": fmt.Sprintf("%#v", err), "Description": re.Description} {
+				if strings.Contains(out, srcToken) {
+					t.Errorf("%s contains the source token: %s", where, out)
+				}
+			}
+			if !strings.Contains(re.Description, "[REDACTED]") {
+				t.Errorf("Description = %q, want a [REDACTED] marker", re.Description)
+			}
+		})
+	}
+}

@@ -312,7 +312,8 @@ func (p *impersonatedTokenProvider) Token(ctx context.Context) (*auth.Token, err
 
 	status, body, err := doRequest(ctx, p.client, req)
 	if err != nil {
-		return nil, err
+		// The server or a proxy may echo the Authorization header in its error.
+		return nil, scrubSecrets(err, src.Value)
 	}
 	var resp generateAccessTokenResponse
 	if err := json.Unmarshal(body, &resp); err != nil {

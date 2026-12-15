@@ -666,3 +666,111 @@ func TestClassifyTransportErrorKindBeforeDetachingContext(t *testing.T) {
 		t.Errorf("classifyTransportError(%v) = %v, want it to keep the *tls.CertificateVerificationError", in, err)
 	}
 }
+
+// TestRedactByContext checks the patterns that match a secret by what is
+// around it, for values with no recognizable shape.
+func TestRedactByContext(t *testing.T) {
+	const secret = "0pa-que_Value.123"
+	redacted := []string{
+		"Authorization: Bearer " + secret,
+		"authorization: bearer " + secret + "==",
+		"grant_type=refresh_token&refresh_token=" + secret + "&client_id=x",
+		"client_secret=" + secret,
+		"rapt=" + secret + " was rejected",
+		"https://example.com/cb?access_token=" + secret + "&state=1",
+		`id_token="` + secret + `"`,
+		`{"error_description":"bad","rapt":"` + secret + `"}`,
+		`{"client_secret" : "` + secret + `"}`,
+		fmt.Sprintf("%q", `{"refresh_token":"`+secret+`"}`),
+		"RAPT=" + secret,
+	}
+	for _, in := range redacted {
+		if got := redact(in); strings.Contains(got, secret) || !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("redact(%q) = %q, want the secret redacted", in, got)
+		}
+	}
+	// Text that classification and callers depend on must stay as it is.
+	kept := []string{
+		"invalid_grant", "rapt_required", "invalid_rapt", "access_denied", "PERMISSION_DENIED",
+		"Account restricted", "Token has been expired or revoked.",
+		"token response has no access_token",
+		"reauth related error (invalid_rapt)",
+		"token_type=Bearer",
+	}
+	for _, in := range kept {
+		if got := redact(in); got != in {
+			t.Errorf("redact(%q) = %q, want it unchanged", in, got)
+		}
+	}
+}
+
+func TestScrubSecrets(t *testing.T) {
+	const (
+		rapt   = "secret-rapt-value"
+		legacy = "legacy/client+secret"
+	)
+	cause := errors.New("proxy refused " + rapt)
+	in := &RefreshError{
+		Kind:        KindInvalidGrant,
+		Code:        "invalid_grant " + rapt,
+		Subtype:     legacy,
+		Description: "sent " + url.QueryEscape(legacy) + " and " + rapt + rapt,
+		StatusCode:  400,
+		Err:         fmt.Errorf("round trip: %w", cause),
+	}
+	err := scrubSecrets(in, rapt, legacy, "", "short")
+	re, ok := err.(*RefreshError)
+	if !ok || re != in {
+		t.Fatalf("scrubSecrets() = %#v, want the same *RefreshError", err)
+	}
+	want := RefreshError{
+		Kind:        KindInvalidGrant,
+		Code:        "invalid_grant [REDACTED]",
+		Subtype:     "[REDACTED]",
+		Description: "sent [REDACTED] and [REDACTED][REDACTED]",
+		StatusCode:  400,
+	}
+	if re.Kind != want.Kind || re.Code != want.Code || re.Subtype != want.Subtype || re.Description != want.Description || re.StatusCode != want.StatusCode {
+		t.Errorf("scrubSecrets() = %+v, want fields %+v", re, want)
+	}
+	if got, want := re.Err.Error(), "round trip: proxy refused [REDACTED]"; got != want {
+		t.Errorf("Err.Error() = %q, want %q", got, want)
+	}
+	if !errors.Is(err, cause) {
+		t.Error("errors.Is(err, cause) = false, want the original error kept in the chain")
+	}
+	if !errors.Is(err, ErrInvalidGrant) {
+		t.Error("errors.Is(err, ErrInvalidGrant) = false, want the kind unchanged")
+	}
+}
+
+func TestScrubSecretsLeavesOtherErrorsAlone(t *testing.T) {
+	plain := errors.New("context canceled near secret-rapt-value")
+	if got := scrubSecrets(plain, "secret-rapt-value"); got != plain {
+		t.Errorf("scrubSecrets(non-RefreshError) = %v, want the same error", got)
+	}
+	if got := scrubSecrets(nil, "secret-rapt-value"); got != nil {
+		t.Errorf("scrubSecrets(nil) = %v, want nil", got)
+	}
+	// Short values are not replaced, and an unchanged Err is not rewrapped.
+	cause := errors.New("short and sweet")
+	re := &RefreshError{Kind: KindUnknown, Description: "a short text", Err: cause}
+	scrubSecrets(re, "short", "")
+	if re.Description != "a short text" || re.Err != cause {
+		t.Errorf("scrubSecrets() with short values = %+v, want it unchanged", re)
+	}
+	scrubSecrets(re, "not-in-the-text")
+	if re.Err != cause {
+		t.Errorf("scrubSecrets() rewrapped Err = %v, want the original", re.Err)
+	}
+}
+
+// TestScrubSecretsLongestFirst checks that a value that starts with another
+// one is replaced whole.
+func TestScrubSecretsLongestFirst(t *testing.T) {
+	re := &RefreshError{Description: "got abcdefgh-and-more"}
+	scrubSecrets(re, "abcdefgh", "abcdefgh-and-more")
+	if re.Description != "got [REDACTED]" {
+		t.Errorf("Description = %q, want %q", re.Description, "got [REDACTED]")
+	}
+}

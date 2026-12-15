@@ -26,7 +26,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -100,8 +102,10 @@ const caaDeniedDescription = "Account restricted"
 // In errors that oauth2lib returns, Code, Subtype and Description hold the
 // server's text with token-like strings (access tokens, refresh tokens,
 // client secrets, JWTs) replaced with "[REDACTED]", so they are safe to show
-// or log as they are. Error, String and LogValue also redact Err's text and
-// shorten long fields.
+// or log as they are. The refresh token, client secret and RAPT that a user
+// refresh sent, and the source access token that an impersonation request
+// sent, are replaced too, whatever they look like. Error, String and
+// LogValue also redact Err's text and shorten long fields.
 //
 // Only a canceled or expired caller context is returned as the context's
 // error rather than a *RefreshError. To tell whether the caller's own
@@ -208,6 +212,17 @@ var secretPatterns = []string{
 	`1%2[Ff]%2[Ff][0-9A-Za-z.%_-]+`,                     // URL-encoded refresh token (form or query value)
 	`GOCSPX-[0-9A-Za-z._-]+`,                            // OAuth client secret
 	`eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]*`, // JWT (ID token or signed assertion)
+	// The next three match by context, not by the secret's shape, so they
+	// also cover a RAPT, an older client secret or another token format.
+	// Go gcloud uses the same three.
+	//
+	// "Bearer <token>", as in an Authorization header.
+	`(?i:\bBearer\s+[0-9A-Za-z._~+%/-]+=*)`,
+	// name=value in a form body, a URL query or log text. The value may be
+	// quoted, or run up to a space, "&", quote or backslash.
+	`(?i:\b(?:access_token|refresh_token|id_token|client_secret|rapt)=(?:\\"[^"\\\s]+\\"|"[^"\s]+"|'[^'\s]+'|[^&\s"'\\]+))`,
+	// "name": "value" in JSON, plain or escaped as %q would print it.
+	`(?i:\\?"(?:access_token|refresh_token|id_token|client_secret|rapt)\\?"\s*:\s*\\?"[^"\\\s]+\\?")`,
 }
 
 var secretPattern = regexp.MustCompile(strings.Join(secretPatterns, "|"))
@@ -215,6 +230,53 @@ var secretPattern = regexp.MustCompile(strings.Join(secretPatterns, "|"))
 // redact replaces token-like strings in s with "[REDACTED]".
 func redact(s string) string {
 	return secretPattern.ReplaceAllString(s, "[REDACTED]")
+}
+
+// minScrubLen is the shortest value scrubSecrets replaces. A shorter value
+// could also match ordinary words in an error message.
+const minScrubLen = 8
+
+// scrubSecrets replaces the given values with "[REDACTED]" in err's Code,
+// Subtype, Description and Err text, if err is a *RefreshError, and returns
+// err. It looks for each value as it is and URL-encoded, and ignores values
+// shorter than minScrubLen.
+//
+// redact only knows what Google credentials look like. scrubSecrets is for
+// the secrets a request sent, so that a server or proxy that echoes one back
+// can't put it in the error even if it has no recognizable shape.
+func scrubSecrets(err error, secrets ...string) error {
+	var re *RefreshError
+	if !errors.As(err, &re) {
+		return err
+	}
+	var values []string
+	for _, s := range secrets {
+		if len(s) < minScrubLen {
+			continue
+		}
+		values = append(values, s)
+		if enc := url.QueryEscape(s); enc != s {
+			values = append(values, enc)
+		}
+	}
+	if len(values) == 0 {
+		return err
+	}
+	// Longest first, so a value that starts with another one goes whole.
+	sort.SliceStable(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	pairs := make([]string, 0, 2*len(values))
+	for _, v := range values {
+		pairs = append(pairs, v, "[REDACTED]")
+	}
+	r := strings.NewReplacer(pairs...)
+	re.Code, re.Subtype, re.Description = r.Replace(re.Code), r.Replace(re.Subtype), r.Replace(re.Description)
+	if re.Err != nil {
+		if msg := re.Err.Error(); r.Replace(msg) != msg {
+			// Keep the original error for errors.Is and errors.As.
+			re.Err = &detachedError{msg: r.Replace(msg), cause: re.Err}
+		}
+	}
+	return err
 }
 
 // sanitize redacts s and shortens it.
@@ -389,8 +451,9 @@ func classifyTransportError(ctx context.Context, err error) error {
 	return &RefreshError{Kind: kind, Err: err}
 }
 
-// detachedError keeps the original message and the error that decided the
-// kind, but not the context error it also wrapped.
+// detachedError has its own message and unwraps to cause only. It is used
+// to keep the error that decided the kind without the context error it also
+// wrapped, and by scrubSecrets to change an error's text.
 type detachedError struct {
 	msg   string
 	cause error

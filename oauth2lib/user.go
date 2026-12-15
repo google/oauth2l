@@ -203,7 +203,8 @@ func (p *userTokenProvider) Token(ctx context.Context) (*auth.Token, error) {
 
 	status, body, err := doRequest(ctx, p.client, req)
 	if err != nil {
-		return nil, err
+		// The server or a proxy may echo the request in its error.
+		return nil, scrubSecrets(err, refreshToken, p.clientSecret, rapt)
 	}
 	return p.parseResponse(status, body, refreshToken, rapt)
 }

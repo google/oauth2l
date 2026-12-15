@@ -16,10 +16,13 @@
 package oauth2lib
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -445,5 +448,98 @@ func TestUserTokenConcurrent(t *testing.T) {
 	}
 	if got := len(srv.recordedForms()); got != n {
 		t.Errorf("server got %d requests, want %d (one per Token call)", got, n)
+	}
+}
+
+// errTransport fails every request with err.
+type errTransport struct{ err error }
+
+func (e errTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
+
+// TestUserTokenScrubsEchoedRequestSecrets checks that the refresh token,
+// client secret and RAPT a refresh sent don't appear in the error, even
+// though none of them looks like a Google credential.
+func TestUserTokenScrubsEchoedRequestSecrets(t *testing.T) {
+	const (
+		refreshToken = "opaque-refresh-token"
+		clientSecret = "legacy/client+secret"
+		rapt         = "secret-rapt-value"
+	)
+	secrets := []string{refreshToken, clientSecret, url.QueryEscape(clientSecret), rapt}
+	echoed := strings.Join(secrets, " ")
+	errProxy := errors.New("proxy refused the request")
+	tests := []struct {
+		name     string
+		resp     fakeResponse
+		client   *http.Client
+		wantKind ErrorKind
+		wantIs   error // nil if the kind has no sentinel error
+	}{
+		{
+			name:     "oauth_error",
+			resp:     fakeResponse{status: 400, body: fmt.Sprintf(`{"error":"invalid_grant","error_subtype":%q,"error_description":%q}`, rapt, "bad credentials: "+echoed)},
+			wantKind: KindInvalidGrant,
+			wantIs:   ErrInvalidGrant,
+		},
+		{
+			name:     "rapt_required",
+			resp:     fakeResponse{status: 400, body: fmt.Sprintf(`{"error":"invalid_grant","error_subtype":"invalid_rapt","error_description":%q}`, "rejected "+echoed)},
+			wantKind: KindReauthRequired,
+			wantIs:   ErrReauthRequired,
+		},
+		{
+			name:     "rpc_status_error",
+			resp:     fakeResponse{status: 403, body: fmt.Sprintf(`{"error":{"code":403,"message":%q,"status":"PERMISSION_DENIED"}}`, "denied for "+echoed)},
+			wantKind: KindUnknown,
+		},
+		{
+			name:     "transport_error",
+			client:   &http.Client{Transport: errTransport{fmt.Errorf("%w: body was %s", errProxy, echoed)}},
+			wantKind: KindTransient,
+			wantIs:   errProxy, // the original error stays in the chain
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newFakeServer(t, tt.resp)
+			if tt.client != nil {
+				srv = newFakeServer(t)
+			}
+			p := newTestUserProvider(t, srv, Config{
+				JSON:   userJSON(t, map[string]any{"token_uri": srv.URL + "/token", "refresh_token": refreshToken, "client_secret": clientSecret}),
+				Client: tt.client,
+				RAPT:   func(context.Context) (string, error) { return rapt, nil },
+			})
+			_, err := p.Token(t.Context())
+			var re *RefreshError
+			if !errors.As(err, &re) {
+				t.Fatalf("Token() error = %v, want a *RefreshError", err)
+			}
+			if re.Kind != tt.wantKind || (tt.wantIs != nil && !errors.Is(err, tt.wantIs)) {
+				t.Errorf("Token() error = %v (kind %v), want kind %v matching %v", err, re.Kind, tt.wantKind, tt.wantIs)
+			}
+			var logged bytes.Buffer
+			slog.New(slog.NewJSONHandler(&logged, nil)).Error("token", "err", err)
+			outputs := map[string]string{
+				"Error()": err.Error(),
+				"%+v":     fmt.Sprintf("%+v", err),
+				"%#v":     fmt.Sprintf("%#v", err),
+				"slog":    logged.String(),
+				"fields":  re.Code + "|" + re.Subtype + "|" + re.Description,
+			}
+			if re.Err != nil {
+				outputs["Err"] = re.Err.Error()
+			}
+			for where, out := range outputs {
+				for _, secret := range secrets {
+					if strings.Contains(out, secret) {
+						t.Errorf("%s contains %q: %s", where, secret, out)
+					}
+				}
+			}
+			if !strings.Contains(err.Error(), "[REDACTED]") {
+				t.Errorf("Error() = %q, want a [REDACTED] marker", err.Error())
+			}
+		})
 	}
 }
