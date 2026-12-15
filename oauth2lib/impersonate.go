@@ -254,12 +254,9 @@ func newImpersonatedTokenProvider(ctx context.Context, cfg *ImpersonationConfig)
 // bad endpoint fails when the credentials are built rather than on the first
 // Token call. The URL is not included in the error.
 func validateEndpoint(endpoint string) error {
-	u, err := url.Parse(endpoint)
-	// Check for '?' and '#' in the string itself: url.Parse leaves RawQuery
-	// and Fragment empty for a bare trailing "?" or "#", and the IAM path is
+	// A bare trailing "?" or "#" matters here because the IAM path is
 	// appended to the endpoint as a string.
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil ||
-		strings.ContainsAny(endpoint, "?#") || strings.ContainsFunc(endpoint, unicode.IsSpace) {
+	if !isPlainHTTPURL(endpoint) {
 		return errors.New("oauth2lib: IAM endpoint must be an absolute http or https URL with a host name and without user info, spaces, a query or a fragment")
 	}
 	return nil

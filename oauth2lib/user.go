@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"cloud.google.com/go/auth"
 )
@@ -157,15 +158,26 @@ func cleanScopes(scopes []string) []string {
 	return out
 }
 
-// validateTokenURL rejects token URLs that could never be sent, so that a
-// bad Config.TokenURL or token_uri fails when the credentials are built
-// rather than on the first Token call. The URL is not included in the error.
+// validateTokenURL rejects token URLs that could never be sent or that carry
+// more than an address, so that a bad Config.TokenURL or token_uri fails when
+// the credentials are built rather than on the first Token call. The URL is
+// not included in the error.
 func validateTokenURL(tokenURL string) error {
-	u, err := url.Parse(tokenURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return errors.New("oauth2lib: token URL must be an absolute http or https URL")
+	if !isPlainHTTPURL(tokenURL) {
+		return errors.New("oauth2lib: token URL must be an absolute http or https URL with a host name and without user info, spaces, a query or a fragment")
 	}
 	return nil
+}
+
+// isPlainHTTPURL reports whether raw is an absolute http or https URL with a
+// host name and without user info, spaces, a query or a fragment. It is the
+// check shared by the token URL and the IAM endpoint. '?' and '#' are looked
+// for in the string itself, since url.Parse leaves RawQuery and Fragment
+// empty for a bare trailing "?" or "#".
+func isPlainHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil &&
+		!strings.ContainsAny(raw, "?#") && !strings.ContainsFunc(raw, unicode.IsSpace)
 }
 
 // Token sends a refresh_token grant and returns the new access token.

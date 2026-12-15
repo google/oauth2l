@@ -216,6 +216,9 @@ func TestUserTokenURL(t *testing.T) {
 		{"config_overrides_json", "https://mtls.example/token", "https://json.example/token", "https://mtls.example/token"},
 		{"json_token_uri", "", "https://json.example/token", "https://json.example/token"},
 		{"default", "", nil, "https://oauth2.googleapis.com/token"},
+		{"plain_http", "http://sts.example/token", nil, "http://sts.example/token"},
+		{"port_and_path", "https://sts.example:8443/v1/token", nil, "https://sts.example:8443/v1/token"},
+		{"ipv6_loopback", "http://[::1]:8080/token", nil, "http://[::1]:8080/token"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,6 +406,16 @@ func TestNewUserTokenProviderErrors(t *testing.T) {
 		{"unparsable_token_uri", Config{JSON: userJSON(t, map[string]any{"token_uri": "https://a b\x7f/"}), Client: client}, "token URL must be"},
 		{"token_uri_without_host", Config{JSON: userJSON(t, map[string]any{"token_uri": "https:///token"}), Client: client}, "token URL must be"},
 		{"non_http_token_url", Config{JSON: userJSON(t, nil), TokenURL: "file://host/token", Client: client}, "token URL must be"},
+		{"token_url_with_userinfo", Config{JSON: userJSON(t, nil), TokenURL: "https://user:pass@sts.example/token", Client: client}, "token URL must be"},
+		{"token_uri_with_userinfo", Config{JSON: userJSON(t, map[string]any{"token_uri": "https://user@sts.example/token"}), Client: client}, "token URL must be"},
+		{"token_url_with_query", Config{JSON: userJSON(t, nil), TokenURL: "https://sts.example/token?audience=x", Client: client}, "token URL must be"},
+		{"token_uri_with_query", Config{JSON: userJSON(t, map[string]any{"token_uri": "https://sts.example/token?audience=x"}), Client: client}, "token URL must be"},
+		{"token_url_bare_query", Config{JSON: userJSON(t, nil), TokenURL: "https://sts.example/token?", Client: client}, "token URL must be"},
+		{"token_url_with_fragment", Config{JSON: userJSON(t, nil), TokenURL: "https://sts.example/token#frag", Client: client}, "token URL must be"},
+		{"token_url_bare_fragment", Config{JSON: userJSON(t, nil), TokenURL: "https://sts.example/token#", Client: client}, "token URL must be"},
+		{"token_url_with_space", Config{JSON: userJSON(t, nil), TokenURL: "https://sts.example/token x", Client: client}, "token URL must be"},
+		{"token_url_trailing_space", Config{JSON: userJSON(t, nil), TokenURL: "https://sts.example/token ", Client: client}, "token URL must be"},
+		{"token_url_port_without_host", Config{JSON: userJSON(t, nil), TokenURL: "https://:8080/token", Client: client}, "token URL must be"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
