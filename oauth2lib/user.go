@@ -201,10 +201,10 @@ func (p *userTokenProvider) Token(ctx context.Context) (*auth.Token, error) {
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	status, body, err := doRequest(ctx, p.client, req)
+	// The server or a proxy may echo the request in its error.
+	status, body, err := doRequest(ctx, p.client, req, refreshToken, p.clientSecret, rapt)
 	if err != nil {
-		// The server or a proxy may echo the request in its error.
-		return nil, scrubSecrets(err, refreshToken, p.clientSecret, rapt)
+		return nil, err
 	}
 	return p.parseResponse(status, body, refreshToken, rapt)
 }

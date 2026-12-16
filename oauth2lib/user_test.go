@@ -543,3 +543,32 @@ func TestUserTokenScrubsEchoedRequestSecrets(t *testing.T) {
 		})
 	}
 }
+
+// TestUserTokenScrubsPartlyMatchedSecrets checks that a client secret and a
+// RAPT are scrubbed whole when a pattern matches only the start of them.
+func TestUserTokenScrubsPartlyMatchedSecrets(t *testing.T) {
+	const (
+		clientSecret = "my&secret&value123"
+		rapt         = "part1=part2-secret"
+	)
+	desc := "bad request: client_secret=" + clientSecret + " rapt=" + rapt + " Authorization: Bearer " + rapt
+	srv := newFakeServer(t, fakeResponse{status: 400, body: fmt.Sprintf(`{"error":"invalid_grant","error_description":%q}`, desc)})
+	p := newTestUserProvider(t, srv, Config{
+		JSON: userJSON(t, map[string]any{"token_uri": srv.URL + "/token", "client_secret": clientSecret}),
+		RAPT: func(context.Context) (string, error) { return rapt, nil },
+	})
+	_, err := p.Token(t.Context())
+	var re *RefreshError
+	if !errors.As(err, &re) || !errors.Is(err, ErrInvalidGrant) {
+		t.Fatalf("Token() error = %v, want a *RefreshError matching ErrInvalidGrant", err)
+	}
+	if want := "bad request: [REDACTED] [REDACTED] Authorization: [REDACTED]"; re.Description != want {
+		t.Errorf("Token() error Description = %q, want %q", re.Description, want)
+	}
+	out := fmt.Sprintf("%v|%#v", err, err)
+	for _, part := range []string{"value123", "secret&", "part2-secret"} {
+		if strings.Contains(out, part) {
+			t.Errorf("Token() error contains %q: %s", part, out)
+		}
+	}
+}

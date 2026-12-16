@@ -1274,3 +1274,36 @@ func TestImpersonateScrubsEchoedSourceToken(t *testing.T) {
 		})
 	}
 }
+
+// valueSource is a token provider that returns its own value as the token.
+type valueSource string
+
+func (s valueSource) Token(context.Context) (*auth.Token, error) {
+	return &auth.Token{Value: string(s), Type: "Bearer"}, nil
+}
+
+// TestImpersonateScrubsBearerTokenWithColon checks that a source token is
+// scrubbed whole when the Bearer pattern matches only the start of it.
+func TestImpersonateScrubsBearerTokenWithColon(t *testing.T) {
+	const srcToken = "v1:tenant:super-secret-value"
+	srv := newFakeIAM(t, fakeResponse{
+		status: 401,
+		body:   fmt.Sprintf(`{"error":{"code":401,"message":%q,"status":"UNAUTHENTICATED"}}`, "bad header Authorization: Bearer "+srcToken),
+	})
+	source := auth.NewCredentials(&auth.CredentialsOptions{TokenProvider: valueSource(srcToken)})
+	creds, err := Impersonate(t.Context(), testImpersonationConfig(srv, source))
+	if err != nil {
+		t.Fatalf("Impersonate() error = %v", err)
+	}
+	_, err = creds.Token(t.Context())
+	var re *RefreshError
+	if !errors.As(err, &re) {
+		t.Fatalf("Token() error = %v, want a *RefreshError", err)
+	}
+	if want := "bad header Authorization: [REDACTED]"; re.Description != want {
+		t.Errorf("Token() error Description = %q, want %q", re.Description, want)
+	}
+	if out := fmt.Sprintf("%v|%#v", err, err); strings.Contains(out, "tenant") || strings.Contains(out, "super-secret-value") {
+		t.Errorf("Token() error contains part of the source token: %s", out)
+	}
+}

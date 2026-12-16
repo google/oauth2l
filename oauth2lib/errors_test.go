@@ -683,6 +683,14 @@ func TestRedactByContext(t *testing.T) {
 		`{"client_secret" : "` + secret + `"}`,
 		fmt.Sprintf("%q", `{"refresh_token":"`+secret+`"}`),
 		"RAPT=" + secret,
+		"jwt-bearer Bearer " + secret,
+		`{"rapt":"abc\"` + secret + `"}`,
+		`rapt="abc\"` + secret + `"`,
+		fmt.Sprintf("%q", `{"rapt":"abc\"`+secret+`"}`),
+		`{"client_secret":"\u0026` + secret + `"}`,
+		fmt.Sprintf("%q", `{"client_secret":"\u0026`+secret+`"}`),
+		`{"rapt":"` + secret + `\\"}`,
+		`rapt="` + secret + `\"`,
 	}
 	for _, in := range redacted {
 		if got := redact(in); strings.Contains(got, secret) || !strings.Contains(got, "[REDACTED]") {
@@ -696,11 +704,76 @@ func TestRedactByContext(t *testing.T) {
 		"token response has no access_token",
 		"reauth related error (invalid_rapt)",
 		"token_type=Bearer",
+		"Invalid jwt-bearer assertion",
+		"unsupported grant urn:ietf:params:oauth:grant-type:jwt-bearer was sent",
+		`{"rapt":""}`,
 	}
 	for _, in := range kept {
 		if got := redact(in); got != in {
 			t.Errorf("redact(%q) = %q, want it unchanged", in, got)
 		}
+	}
+}
+
+// TestRedactWhole checks the exact output for inputs where a match could
+// stop early and leave the end of a value in place.
+func TestRedactWhole(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{name: "escaped_quote", in: `{"rapt":"abc\"def123456"}`, want: `{[REDACTED]}`},
+		{name: "unicode_escape", in: `{"client_secret":"secret\u0026part2"}`, want: `{[REDACTED]}`},
+		{name: "next_field_kept", in: `{"rapt":"abc\"def","other":"keep"}`, want: `{[REDACTED],"other":"keep"}`},
+		{name: "quoted_json_backslash", in: fmt.Sprintf("%q", `{"rapt":"abc\\def123456"}`), want: `"{[REDACTED]}"`},
+		{name: "bearer_known_token", in: "Authorization: Bearer ya29." + "abc", want: "Authorization: [REDACTED]"},
+		{name: "grant_type_then_bearer", in: "grant-type:jwt-bearer Bearer tok123", want: "grant-type:jwt-bearer [REDACTED]"},
+		{name: "saml2_grant_type", in: "grant-type:saml2-bearer Bearer tok123", want: "grant-type:saml2-bearer [REDACTED]"},
+		{name: "other_hyphenated_bearer", in: "X-Bearer tok123", want: "X-[REDACTED]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := redact(tt.in); got != tt.want {
+				t.Errorf("redact(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestClassifyResponseRedactsOverlaps checks the description when a pattern
+// and a sent secret match overlapping text: neither may leave part of the
+// other behind.
+func TestClassifyResponseRedactsOverlaps(t *testing.T) {
+	tests := []struct{ name, secret, desc, want string }{
+		// A pattern matches only the start of the sent secret.
+		{name: "bearer_colon", secret: "v1:tenant:super-secret", desc: "Authorization: Bearer v1:tenant:super-secret", want: "Authorization: [REDACTED]"},
+		{name: "bearer_equals", secret: "part1=part2-secret", desc: "Authorization: Bearer part1=part2-secret", want: "Authorization: [REDACTED]"},
+		{name: "form_ampersand", secret: "my&secret&value123", desc: "client_secret=my&secret&value123", want: "[REDACTED]"},
+		{name: "refresh_token_prefix_inside", secret: "abc1//def-secret", desc: "sent abc1//def-secret", want: "sent [REDACTED]"},
+		// The sent secret is inside a longer token that a pattern matches.
+		{name: "inside_bearer_token", secret: "mysecret1", desc: "Authorization: Bearer tok_mysecret1_rest", want: "Authorization: [REDACTED]"},
+		{name: "inside_access_token", secret: "mysecret1", desc: "invalid ya29." + "a0Abc_mysecret1_xyz", want: "invalid [REDACTED]"},
+		{name: "inside_form_value", secret: "mysecret1", desc: "rapt=abc_mysecret1_rest&x=1", want: "[REDACTED]&x=1"},
+		{name: "twice_in_a_row", secret: "mysecret1", desc: "got mysecret1mysecret1 twice", want: "got [REDACTED][REDACTED] twice"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"error":"invalid_grant","error_description":%q}`, tt.desc)
+			e := classifyResponse(400, []byte(body), tt.secret)
+			if e.Description != tt.want || e.Kind != KindInvalidGrant {
+				t.Errorf("classifyResponse(400, %s, %q) = kind %v, description %q; want %v, %q", body, tt.secret, e.Kind, e.Description, KindInvalidGrant, tt.want)
+			}
+		})
+	}
+}
+
+// TestClassifyResponseKindIgnoresSecrets checks that the kind comes from what
+// the server sent, even if a sent secret has the same text as an error code.
+func TestClassifyResponseKindIgnoresSecrets(t *testing.T) {
+	const (
+		body   = `{"error":"invalid_grant","error_subtype":"rapt_required"}`
+		secret = "rapt_required"
+	)
+	e := classifyResponse(400, []byte(body), secret)
+	if e.Kind != KindReauthRequired || e.Subtype != "[REDACTED]" {
+		t.Errorf("classifyResponse(400, %s, %q) = kind %v, subtype %q; want %v, %q", body, secret, e.Kind, e.Subtype, KindReauthRequired, "[REDACTED]")
 	}
 }
 
