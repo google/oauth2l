@@ -666,3 +666,184 @@ func TestClassifyTransportErrorKindBeforeDetachingContext(t *testing.T) {
 		t.Errorf("classifyTransportError(%v) = %v, want it to keep the *tls.CertificateVerificationError", in, err)
 	}
 }
+
+// TestRedactByContext checks the patterns that match a secret by what is
+// around it, for values with no recognizable shape.
+func TestRedactByContext(t *testing.T) {
+	const secret = "0pa-que_Value.123"
+	redacted := []string{
+		"Authorization: Bearer " + secret,
+		"authorization: bearer " + secret + "==",
+		"grant_type=refresh_token&refresh_token=" + secret + "&client_id=x",
+		"client_secret=" + secret,
+		"rapt=" + secret + " was rejected",
+		"https://example.com/cb?access_token=" + secret + "&state=1",
+		`id_token="` + secret + `"`,
+		`{"error_description":"bad","rapt":"` + secret + `"}`,
+		`{"client_secret" : "` + secret + `"}`,
+		fmt.Sprintf("%q", `{"refresh_token":"`+secret+`"}`),
+		"RAPT=" + secret,
+		"jwt-bearer Bearer " + secret,
+		`{"rapt":"abc\"` + secret + `"}`,
+		`rapt="abc\"` + secret + `"`,
+		fmt.Sprintf("%q", `{"rapt":"abc\"`+secret+`"}`),
+		`{"client_secret":"\u0026` + secret + `"}`,
+		fmt.Sprintf("%q", `{"client_secret":"\u0026`+secret+`"}`),
+		`{"rapt":"` + secret + `\\"}`,
+		`rapt="` + secret + `\"`,
+	}
+	for _, in := range redacted {
+		if got := redact(in); strings.Contains(got, secret) || !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("redact(%q) = %q, want the secret redacted", in, got)
+		}
+	}
+	// Text that classification and callers depend on must stay as it is.
+	kept := []string{
+		"invalid_grant", "rapt_required", "invalid_rapt", "access_denied", "PERMISSION_DENIED",
+		"Account restricted", "Token has been expired or revoked.",
+		"token response has no access_token",
+		"reauth related error (invalid_rapt)",
+		"token_type=Bearer",
+		"Invalid jwt-bearer assertion",
+		"unsupported grant urn:ietf:params:oauth:grant-type:jwt-bearer was sent",
+		`{"rapt":""}`,
+	}
+	for _, in := range kept {
+		if got := redact(in); got != in {
+			t.Errorf("redact(%q) = %q, want it unchanged", in, got)
+		}
+	}
+}
+
+// TestRedactWhole checks the exact output for inputs where a match could
+// stop early and leave the end of a value in place.
+func TestRedactWhole(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{name: "escaped_quote", in: `{"rapt":"abc\"def123456"}`, want: `{[REDACTED]}`},
+		{name: "unicode_escape", in: `{"client_secret":"secret\u0026part2"}`, want: `{[REDACTED]}`},
+		{name: "next_field_kept", in: `{"rapt":"abc\"def","other":"keep"}`, want: `{[REDACTED],"other":"keep"}`},
+		{name: "quoted_json_backslash", in: fmt.Sprintf("%q", `{"rapt":"abc\\def123456"}`), want: `"{[REDACTED]}"`},
+		{name: "bearer_known_token", in: "Authorization: Bearer ya29." + "abc", want: "Authorization: [REDACTED]"},
+		{name: "grant_type_then_bearer", in: "grant-type:jwt-bearer Bearer tok123", want: "grant-type:jwt-bearer [REDACTED]"},
+		{name: "saml2_grant_type", in: "grant-type:saml2-bearer Bearer tok123", want: "grant-type:saml2-bearer [REDACTED]"},
+		{name: "other_hyphenated_bearer", in: "X-Bearer tok123", want: "X-[REDACTED]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := redact(tt.in); got != tt.want {
+				t.Errorf("redact(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestClassifyResponseRedactsOverlaps checks the description when a pattern
+// and a sent secret match overlapping text: neither may leave part of the
+// other behind.
+func TestClassifyResponseRedactsOverlaps(t *testing.T) {
+	tests := []struct{ name, secret, desc, want string }{
+		// A pattern matches only the start of the sent secret.
+		{name: "bearer_colon", secret: "v1:tenant:super-secret", desc: "Authorization: Bearer v1:tenant:super-secret", want: "Authorization: [REDACTED]"},
+		{name: "bearer_equals", secret: "part1=part2-secret", desc: "Authorization: Bearer part1=part2-secret", want: "Authorization: [REDACTED]"},
+		{name: "form_ampersand", secret: "my&secret&value123", desc: "client_secret=my&secret&value123", want: "[REDACTED]"},
+		{name: "refresh_token_prefix_inside", secret: "abc1//def-secret", desc: "sent abc1//def-secret", want: "sent [REDACTED]"},
+		// The sent secret is inside a longer token that a pattern matches.
+		{name: "inside_bearer_token", secret: "mysecret1", desc: "Authorization: Bearer tok_mysecret1_rest", want: "Authorization: [REDACTED]"},
+		{name: "inside_access_token", secret: "mysecret1", desc: "invalid ya29." + "a0Abc_mysecret1_xyz", want: "invalid [REDACTED]"},
+		{name: "inside_form_value", secret: "mysecret1", desc: "rapt=abc_mysecret1_rest&x=1", want: "[REDACTED]&x=1"},
+		{name: "twice_in_a_row", secret: "mysecret1", desc: "got mysecret1mysecret1 twice", want: "got [REDACTED][REDACTED] twice"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"error":"invalid_grant","error_description":%q}`, tt.desc)
+			e := classifyResponse(400, []byte(body), tt.secret)
+			if e.Description != tt.want || e.Kind != KindInvalidGrant {
+				t.Errorf("classifyResponse(400, %s, %q) = kind %v, description %q; want %v, %q", body, tt.secret, e.Kind, e.Description, KindInvalidGrant, tt.want)
+			}
+		})
+	}
+}
+
+// TestClassifyResponseKindIgnoresSecrets checks that the kind comes from what
+// the server sent, even if a sent secret has the same text as an error code.
+func TestClassifyResponseKindIgnoresSecrets(t *testing.T) {
+	const (
+		body   = `{"error":"invalid_grant","error_subtype":"rapt_required"}`
+		secret = "rapt_required"
+	)
+	e := classifyResponse(400, []byte(body), secret)
+	if e.Kind != KindReauthRequired || e.Subtype != "[REDACTED]" {
+		t.Errorf("classifyResponse(400, %s, %q) = kind %v, subtype %q; want %v, %q", body, secret, e.Kind, e.Subtype, KindReauthRequired, "[REDACTED]")
+	}
+}
+
+func TestScrubSecrets(t *testing.T) {
+	const (
+		rapt   = "secret-rapt-value"
+		legacy = "legacy/client+secret"
+	)
+	cause := errors.New("proxy refused " + rapt)
+	in := &RefreshError{
+		Kind:        KindInvalidGrant,
+		Code:        "invalid_grant " + rapt,
+		Subtype:     legacy,
+		Description: "sent " + url.QueryEscape(legacy) + " and " + rapt + rapt,
+		StatusCode:  400,
+		Err:         fmt.Errorf("round trip: %w", cause),
+	}
+	err := scrubSecrets(in, rapt, legacy, "", "short")
+	re, ok := err.(*RefreshError)
+	if !ok || re != in {
+		t.Fatalf("scrubSecrets() = %#v, want the same *RefreshError", err)
+	}
+	want := RefreshError{
+		Kind:        KindInvalidGrant,
+		Code:        "invalid_grant [REDACTED]",
+		Subtype:     "[REDACTED]",
+		Description: "sent [REDACTED] and [REDACTED][REDACTED]",
+		StatusCode:  400,
+	}
+	if re.Kind != want.Kind || re.Code != want.Code || re.Subtype != want.Subtype || re.Description != want.Description || re.StatusCode != want.StatusCode {
+		t.Errorf("scrubSecrets() = %+v, want fields %+v", re, want)
+	}
+	if got, want := re.Err.Error(), "round trip: proxy refused [REDACTED]"; got != want {
+		t.Errorf("Err.Error() = %q, want %q", got, want)
+	}
+	if !errors.Is(err, cause) {
+		t.Error("errors.Is(err, cause) = false, want the original error kept in the chain")
+	}
+	if !errors.Is(err, ErrInvalidGrant) {
+		t.Error("errors.Is(err, ErrInvalidGrant) = false, want the kind unchanged")
+	}
+}
+
+func TestScrubSecretsLeavesOtherErrorsAlone(t *testing.T) {
+	plain := errors.New("context canceled near secret-rapt-value")
+	if got := scrubSecrets(plain, "secret-rapt-value"); got != plain {
+		t.Errorf("scrubSecrets(non-RefreshError) = %v, want the same error", got)
+	}
+	if got := scrubSecrets(nil, "secret-rapt-value"); got != nil {
+		t.Errorf("scrubSecrets(nil) = %v, want nil", got)
+	}
+	// Short values are not replaced, and an unchanged Err is not rewrapped.
+	cause := errors.New("short and sweet")
+	re := &RefreshError{Kind: KindUnknown, Description: "a short text", Err: cause}
+	scrubSecrets(re, "short", "")
+	if re.Description != "a short text" || re.Err != cause {
+		t.Errorf("scrubSecrets() with short values = %+v, want it unchanged", re)
+	}
+	scrubSecrets(re, "not-in-the-text")
+	if re.Err != cause {
+		t.Errorf("scrubSecrets() rewrapped Err = %v, want the original", re.Err)
+	}
+}
+
+// TestScrubSecretsLongestFirst checks that a value that starts with another
+// one is replaced whole.
+func TestScrubSecretsLongestFirst(t *testing.T) {
+	re := &RefreshError{Description: "got abcdefgh-and-more"}
+	scrubSecrets(re, "abcdefgh", "abcdefgh-and-more")
+	if re.Description != "got [REDACTED]" {
+		t.Errorf("Description = %q, want %q", re.Description, "got [REDACTED]")
+	}
+}
