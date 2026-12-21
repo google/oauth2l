@@ -42,9 +42,9 @@ RUN apk --no-cache upgrade && \
       "zlib>=1.4-r0" \
       "brotli-libs>=1.2.1-r0" \
       "musl>=1.2.6-r3" \
-      "busybox>=1.37.0-r32" \
-      "busybox-binsh>=1.37.0-r32" \
-      "ssl_client>=1.37.0-r32" && \
+      "busybox>=1.37.0-r35" \
+      "busybox-binsh>=1.37.0-r35" \
+      "ssl_client>=1.37.0-r35" && \
     update-ca-certificates
 
 COPY --from=builder /src/build/linux_amd64/oauth2l /bin/oauth2l
