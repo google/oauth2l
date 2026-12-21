@@ -436,6 +436,10 @@ func TestNewServiceAccountTokenProviderErrors(t *testing.T) {
 		{"truncated_json", Config{JSON: saJSON(t, nil)[:200], Client: client}, "parsing service_account JSON"},
 		{"relative_token_url", Config{JSON: saJSON(t, nil), TokenURL: "/token", Client: client}, "token URL must be"},
 		{"token_uri_without_host", Config{JSON: saJSON(t, map[string]any{"token_uri": "https:///token"}), Client: client}, "token URL must be"},
+		{"token_url_with_userinfo", Config{JSON: saJSON(t, nil), TokenURL: "https://user:pass@sts.example/token", Client: client}, "token URL must be"},
+		{"token_uri_with_query", Config{JSON: saJSON(t, map[string]any{"token_uri": "https://sts.example/token?audience=x"}), Client: client}, "token URL must be"},
+		{"token_url_with_fragment", Config{JSON: saJSON(t, nil), TokenURL: "https://sts.example/token#frag", Client: client}, "token URL must be"},
+		{"token_url_with_space", Config{JSON: saJSON(t, nil), TokenURL: "https://sts.example/token x", Client: client}, "token URL must be"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := newServiceAccountTokenProvider(&tc.cfg)

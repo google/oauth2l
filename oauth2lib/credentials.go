@@ -42,7 +42,9 @@ type Config struct {
 	Scopes []string
 	// TokenURL overrides the JSON's token_uri for authorized_user and
 	// service_account credentials. If empty, the JSON's token_uri is used,
-	// and https://oauth2.googleapis.com/token if the JSON has none.
+	// and https://oauth2.googleapis.com/token if the JSON has none. Either
+	// way it must be an absolute http or https URL with a host name and
+	// without user info, spaces, a query or a fragment.
 	TokenURL string
 	// UniverseDomain is used when the credential JSON has no universe_domain.
 	// The JSON's own universe_domain always wins, since a key belongs to the
