@@ -16,6 +16,7 @@ package util
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -126,4 +127,63 @@ func TestGenerateServiceAccountAuthTokenErrors(t *testing.T) {
 			t.Errorf("GenerateServiceAccountAuthToken() error = %v, want %v", err, context.Canceled)
 		}
 	})
+}
+
+func TestGenerateServiceAccountIDToken(t *testing.T) {
+	const audience = "https://hello.a.run.app"
+	const serviceAccount = "sa@project.iam.gserviceaccount.com"
+	exp := time.Now().Add(time.Hour).Unix()
+	idToken := fakeIDToken(audience, exp)
+
+	var gotAuthHeader, gotPath string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeader = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("Decode() unexpected error: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"token": %q}`, idToken)
+	}))
+	t.Cleanup(srv.Close)
+
+	origURL := iamIDTokenURL
+	t.Cleanup(func() {
+		iamIDTokenURL = origURL
+	})
+	iamIDTokenURL = srv.URL + "/v1/projects/-/serviceAccounts/%s:generateIdToken"
+
+	tok, err := GenerateServiceAccountIDToken(t.Context(), "source-token", serviceAccount, audience)
+	if err != nil {
+		t.Fatalf("GenerateServiceAccountIDToken() unexpected error: %v", err)
+	}
+	if gotAuthHeader != "Bearer source-token" {
+		t.Errorf("Authorization header = %q, want %q", gotAuthHeader, "Bearer source-token")
+	}
+	if wantPath := "/v1/projects/-/serviceAccounts/" + serviceAccount + ":generateIdToken"; gotPath != wantPath {
+		t.Errorf("request path = %q, want %q", gotPath, wantPath)
+	}
+	if wantBody := map[string]any{"audience": audience, "includeEmail": true}; !reflect.DeepEqual(gotBody, wantBody) {
+		t.Errorf("request body = %v, want %v", gotBody, wantBody)
+	}
+	if tok.Value != idToken || tok.Type != "Bearer" || tok.Expiry.Unix() != exp {
+		t.Errorf("GenerateServiceAccountIDToken() = %+v, want Bearer ID token expiring at %d", tok, exp)
+	}
+	if got := tok.MetadataString("id_token"); got != idToken {
+		t.Errorf("GenerateServiceAccountIDToken().MetadataString(%q) = %q, want %q", "id_token", got, idToken)
+	}
+}
+
+func TestGenerateServiceAccountIDTokenError(t *testing.T) {
+	srv := newTokenServer(t, http.StatusNotFound, `{"error": {"status": "NOT_FOUND"}}`)
+	origURL := iamIDTokenURL
+	t.Cleanup(func() {
+		iamIDTokenURL = origURL
+	})
+	iamIDTokenURL = srv.URL + "/%s:generateIdToken"
+
+	if _, err := GenerateServiceAccountIDToken(t.Context(), "source-token", "sa@project.iam.gserviceaccount.com", "aud"); err == nil || !strings.Contains(err.Error(), "NOT_FOUND") {
+		t.Errorf("GenerateServiceAccountIDToken() error = %v, want error containing %q", err, "NOT_FOUND")
+	}
 }
