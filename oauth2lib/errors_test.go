@@ -727,6 +727,12 @@ func TestRedactWhole(t *testing.T) {
 		{name: "grant_type_then_bearer", in: "grant-type:jwt-bearer Bearer tok123", want: "grant-type:jwt-bearer [REDACTED]"},
 		{name: "saml2_grant_type", in: "grant-type:saml2-bearer Bearer tok123", want: "grant-type:saml2-bearer [REDACTED]"},
 		{name: "other_hyphenated_bearer", in: "X-Bearer tok123", want: "X-[REDACTED]"},
+		{name: "bearer_twice", in: "Bearer Bearer tok123", want: "[REDACTED]"},
+		{name: "bearer_on_next_line", in: "Missing Bearer\nBearer tok123", want: "Missing [REDACTED]"},
+		{name: "bearer_word_then_token", in: "Bearer bearer tok123 x", want: "[REDACTED] x"},
+		{name: "bearer_as_form_value", in: "access_token=Bearer tok123&x=1", want: "[REDACTED]&x=1"},
+		{name: "bearer_as_json_value", in: `{"access_token": "Bearer tok123"}`, want: `{"access_token": "[REDACTED]"}`},
+		{name: "form_value_after_bearer", in: "Bearer rapt=tok123&x=1", want: "[REDACTED]&x=1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -835,6 +841,31 @@ func TestScrubSecretsLeavesOtherErrorsAlone(t *testing.T) {
 	scrubSecrets(re, "not-in-the-text")
 	if re.Err != cause {
 		t.Errorf("scrubSecrets() rewrapped Err = %v, want the original", re.Err)
+	}
+}
+
+// TestScrubSecretsRedactsErrByPattern checks that scrubSecrets redacts
+// the Err text where only a pattern matches, whatever secrets it is given.
+func TestScrubSecretsRedactsErrByPattern(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		secrets []string
+	}{
+		{name: "secret_not_in_text", secrets: []string{"not-in-the-text"}},
+		{name: "no_usable_secrets", secrets: []string{"short", ""}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cause := &url.Error{Op: "Post", URL: "https://oauth2.googleapis.com/token?rapt=raptvalue123&x=1", Err: errors.New("proxy said Bearer tok123")}
+			re := &RefreshError{Kind: KindTransient, Err: cause}
+			scrubSecrets(re, tt.secrets...)
+			const want = `Post "https://oauth2.googleapis.com/token?[REDACTED]&x=1": proxy said [REDACTED]`
+			if got := re.Err.Error(); got != want {
+				t.Errorf("scrubSecrets(re, %q...): Err.Error() = %q, want %q", tt.secrets, got, want)
+			}
+			if !errors.Is(re, cause) {
+				t.Errorf("scrubSecrets(re, %q...): errors.Is(re, cause) = false, want the original error kept in the chain", tt.secrets)
+			}
+		})
 	}
 }
 

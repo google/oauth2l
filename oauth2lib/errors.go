@@ -123,8 +123,10 @@ type RefreshError struct {
 	// StatusCode is the HTTP status code, or 0 if no response was received.
 	StatusCode int
 	// Err is the underlying transport error, such as a network error or a
-	// timeout, if any. It is not redacted, but it never holds response
-	// bodies, and Error and LogValue redact its text.
+	// timeout, if any. It never holds response bodies, and Error and
+	// LogValue redact its text. Where oauth2lib redacts Err itself, it
+	// wraps it so that errors.Is and errors.As still reach the original
+	// error, whose text is not redacted.
 	Err error
 }
 
@@ -221,11 +223,8 @@ var secretPatterns = []string{
 	// here so that the next pattern can't start at the same "bearer" and
 	// redact the word after it.
 	keptPattern,
-	// "Bearer <token>", as in an Authorization header.
-	`(?i:\bBearer\s+[0-9A-Za-z._~+%/-]+=*)`,
-	// name=value in a form body, a URL query or log text. The value may be
-	// quoted, or run up to a space, "&", quote or backslash.
-	`(?i:\b` + secretNames + `=(?:` + escapedQuotedValue + `|` + quotedValue + `|'[^'\s]+'|[^&\s"'\\]+))`,
+	bearerPattern,
+	nameValuePattern,
 	// "name": "value" in JSON.
 	`(?i:"` + secretNames + `"\s*:\s*` + quotedValue + `)`,
 	// The same after %q or json.Marshal escaped the JSON text, as when it
@@ -239,6 +238,16 @@ const (
 
 	// secretNames are the form and JSON field names that hold a secret.
 	secretNames = `(?:access_token|refresh_token|id_token|client_secret|rapt)`
+
+	// bearerPattern is "Bearer <token>", as in an Authorization header. A
+	// repeated "Bearer", as in "Bearer Bearer <token>" or "Missing
+	// Bearer\nBearer <token>", is not taken for the token.
+	bearerPattern = `(?i:\bBearer(?:\s+Bearer\b)*\s+[0-9A-Za-z._~+%/-]+=*)`
+
+	// nameValuePattern is name=value in a form body, a URL query or log
+	// text. The value may be quoted, or run up to a space, "&", quote or
+	// backslash.
+	nameValuePattern = `(?i:\b` + secretNames + `=(?:` + escapedQuotedValue + `|` + quotedValue + `|'[^'\s]+'|[^&\s"'\\]+))`
 
 	// quotedValue is a double-quoted value with no spaces. A backslash
 	// escapes the next character, so \" doesn't end the value and \u0026
@@ -261,8 +270,18 @@ const (
 )
 
 var (
-	secretPattern = regexp.MustCompile(strings.Join(secretPatterns, "|"))
-	keptMatch     = regexp.MustCompile(`^` + keptPattern + `$`)
+	// secretRegexps are searched one after the other, and redactValues
+	// merges what they find. A single regexp finds matches that don't
+	// overlap, so a match that ends inside a secret would hide it from a
+	// pattern that starts there: "Bearer" in "access_token=Bearer <token>",
+	// or "rapt=" in "Bearer rapt=<value>". The Bearer and name=value
+	// patterns are therefore also searched on their own.
+	secretRegexps = []*regexp.Regexp{
+		regexp.MustCompile(strings.Join(secretPatterns, "|")),
+		regexp.MustCompile(keptPattern + `|` + bearerPattern),
+		regexp.MustCompile(nameValuePattern),
+	}
+	keptMatch = regexp.MustCompile(`^` + keptPattern + `$`)
 )
 
 // redact replaces token-like strings in s with "[REDACTED]".
@@ -281,11 +300,13 @@ const redactedPlaceholder = "[REDACTED]"
 // second one needed to see.
 func redactValues(s string, values []string) string {
 	var spans [][2]int // [start, end) of each match
-	for _, m := range secretPattern.FindAllStringIndex(s, -1) {
-		if keptMatch.MatchString(s[m[0]:m[1]]) {
-			continue
+	for _, re := range secretRegexps {
+		for _, m := range re.FindAllStringIndex(s, -1) {
+			if keptMatch.MatchString(s[m[0]:m[1]]) {
+				continue
+			}
+			spans = append(spans, [2]int{m[0], m[1]})
 		}
-		spans = append(spans, [2]int{m[0], m[1]})
 	}
 	for _, v := range values {
 		for from := 0; ; {
@@ -320,10 +341,10 @@ func redactValues(s string, values []string) string {
 // could also match ordinary words in an error message.
 const minScrubLen = 8
 
-// scrubSecrets replaces the given values with "[REDACTED]" in err's Code,
-// Subtype, Description and Err text, if err is a *RefreshError, and returns
-// err. It looks for each value as it is and URL-encoded, and ignores values
-// shorter than minScrubLen.
+// scrubSecrets replaces the given values, and anything secretPatterns
+// match, with "[REDACTED]" in err's Code, Subtype, Description and Err
+// text, if err is a *RefreshError, and returns err. It looks for each value
+// as it is and URL-encoded, and ignores values shorter than minScrubLen.
 //
 // redact only knows what Google credentials look like. scrubSecrets is for
 // the secrets a request sent, so that a server or proxy that echoes one back
@@ -334,13 +355,10 @@ func scrubSecrets(err error, secrets ...string) error {
 		return err
 	}
 	values := secretValues(secrets)
-	if len(values) == 0 {
-		return err
-	}
 	re.Code, re.Subtype, re.Description = redactValues(re.Code, values), redactValues(re.Subtype, values), redactValues(re.Description, values)
 	if re.Err != nil {
 		msg := re.Err.Error()
-		if scrubbed := redactValues(msg, values); scrubbed != redact(msg) {
+		if scrubbed := redactValues(msg, values); scrubbed != msg {
 			// Keep the original error for errors.Is and errors.As.
 			re.Err = &detachedError{msg: scrubbed, cause: re.Err}
 		}
