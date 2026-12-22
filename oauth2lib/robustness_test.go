@@ -670,10 +670,9 @@ func TestTokenFailuresLeakNoSecrets(t *testing.T) {
 	_, keyPEM := testServiceAccountKey(t)
 	keyLine := strings.Split(keyPEM, "\n")[1]
 	// The server echoes token-shaped secrets, which redact recognizes. It
-	// doesn't echo the RAPT: redact matches token patterns only, and a RAPT
-	// has no recognizable shape, so an echoed RAPT would not be redacted.
-	// TODO: decide whether RefreshError should also scrub the exact RAPT,
-	// refresh token and client secret it sent, then echo them here too.
+	// doesn't echo the RAPT, which has no recognizable shape: only the user
+	// refresh that sent it scrubs it, and this response goes to every kind.
+	// TestUserTokenScrubsEchoedRequestSecrets covers that.
 	echoed := strings.Join([]string{fakeAccessToken, fakeRefreshToken, fakeEncodedRT, fakeClientSecret, fakeJWT, robustRotatedRT, robustIAMToken}, " ")
 	secrets := []string{fakeAccessToken, fakeRefreshToken, fakeEncodedRT, fakeClientSecret, fakeJWT,
 		robustRotatedRT, robustIAMToken, robustRAPT, "PRIVATE KEY", keyLine, "eyJ", "ya29.", "1//", "GOCSPX-"}

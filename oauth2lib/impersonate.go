@@ -307,7 +307,8 @@ func (p *impersonatedTokenProvider) Token(ctx context.Context) (*auth.Token, err
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", srcType+" "+src.Value)
 
-	status, body, err := doRequest(ctx, p.client, req)
+	// The server or a proxy may echo the Authorization header in its error.
+	status, body, err := doRequest(ctx, p.client, req, src.Value)
 	if err != nil {
 		return nil, err
 	}

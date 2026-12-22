@@ -26,7 +26,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -100,8 +102,10 @@ const caaDeniedDescription = "Account restricted"
 // In errors that oauth2lib returns, Code, Subtype and Description hold the
 // server's text with token-like strings (access tokens, refresh tokens,
 // client secrets, JWTs) replaced with "[REDACTED]", so they are safe to show
-// or log as they are. Error, String and LogValue also redact Err's text and
-// shorten long fields.
+// or log as they are. The refresh token, client secret and RAPT that a user
+// refresh sent, and the source access token that an impersonation request
+// sent, are replaced too, whatever they look like. Error, String and
+// LogValue also redact Err's text and shorten long fields.
 //
 // Only a canceled or expired caller context is returned as the context's
 // error rather than a *RefreshError. To tell whether the caller's own
@@ -119,8 +123,10 @@ type RefreshError struct {
 	// StatusCode is the HTTP status code, or 0 if no response was received.
 	StatusCode int
 	// Err is the underlying transport error, such as a network error or a
-	// timeout, if any. It is not redacted, but it never holds response
-	// bodies, and Error and LogValue redact its text.
+	// timeout, if any. It never holds response bodies, and Error and
+	// LogValue redact its text. Where oauth2lib redacts Err itself, it
+	// wraps it so that errors.Is and errors.As still reach the original
+	// error, whose text is not redacted.
 	Err error
 }
 
@@ -201,20 +207,180 @@ func (e *RefreshError) LogValue() slog.Value {
 
 const maxDescriptionLen = 300
 
-// secretPatterns match strings that look like Google credentials.
+// secretPatterns match strings that look like Google credentials, or that
+// their context marks as a secret.
 var secretPatterns = []string{
 	`ya29\.[0-9A-Za-z._-]+`,                             // OAuth 2.0 access token
 	`1//[0-9A-Za-z._-]+`,                                // refresh token
 	`1%2[Ff]%2[Ff][0-9A-Za-z.%_-]+`,                     // URL-encoded refresh token (form or query value)
 	`GOCSPX-[0-9A-Za-z._-]+`,                            // OAuth client secret
 	`eyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]*`, // JWT (ID token or signed assertion)
+	// The rest match by context, not by the secret's shape, so they also
+	// cover a RAPT, an older client secret or another token format.
+	//
+	// The end of the grant types "urn:ietf:params:oauth:grant-type:jwt-bearer"
+	// and "...:saml2-bearer". redactValues leaves this match as it is. It is
+	// here so that the next pattern can't start at the same "bearer" and
+	// redact the word after it.
+	keptPattern,
+	bearerPattern,
+	nameValuePattern,
+	// "name": "value" in JSON.
+	`(?i:"` + secretNames + `"\s*:\s*` + quotedValue + `)`,
+	// The same after %q or json.Marshal escaped the JSON text, as when it
+	// is quoted inside another message.
+	`(?i:\\"` + secretNames + `\\"\s*:\s*` + escapedQuotedValue + `)`,
 }
 
-var secretPattern = regexp.MustCompile(strings.Join(secretPatterns, "|"))
+const (
+	// keptPattern is the one entry of secretPatterns that isn't a secret.
+	keptPattern = `(?i:\b(?:jwt|saml2)-bearer\b)`
+
+	// secretNames are the form and JSON field names that hold a secret.
+	secretNames = `(?:access_token|refresh_token|id_token|client_secret|rapt)`
+
+	// bearerPattern is "Bearer <token>", as in an Authorization header. A
+	// repeated "Bearer", as in "Bearer Bearer <token>" or "Missing
+	// Bearer\nBearer <token>", is not taken for the token.
+	bearerPattern = `(?i:\bBearer(?:\s+Bearer\b)*\s+[0-9A-Za-z._~+%/-]+=*)`
+
+	// nameValuePattern is name=value in a form body, a URL query or log
+	// text. The value may be quoted, or run up to a space, "&", quote or
+	// backslash.
+	nameValuePattern = `(?i:\b` + secretNames + `=(?:` + escapedQuotedValue + `|` + quotedValue + `|'[^'\s]+'|[^&\s"'\\]+))`
+
+	// quotedValue is a double-quoted value with no spaces. A backslash
+	// escapes the next character, so \" doesn't end the value and \u0026
+	// is part of it. If the text doesn't read that way, for example when
+	// the value ends in an unescaped backslash, the value runs up to the
+	// next quote.
+	quotedValue = `"(?:(?:\\\S|[^"\\\s])+|[^"\s]+)"`
+
+	// escapedQuotedValue is quotedValue after %q or json.Marshal escaped
+	// the text around it, so the value's own quotes are \". Inside it:
+	//
+	//	\\\\  (4 backslashes) was an escaped backslash
+	//	\\\"  (3 and a quote) was an escaped quote
+	//	\u0026, \\u0026, \\/ and the like (1 to 3 and another character)
+	//	      are escapes added by either level
+	//
+	// Taking 4 backslashes at a time leaves exactly 1 before the quote
+	// that ends the value and 3 before a quote that is part of it.
+	escapedQuotedValue = `\\"(?:\\{4}|\\{3}"|\\{1,3}[^"\\\s]|[^"\\\s])+\\"`
+)
+
+var (
+	// secretRegexps are searched one after the other, and redactValues
+	// merges what they find. A single regexp finds matches that don't
+	// overlap, so a match that ends inside a secret would hide it from a
+	// pattern that starts there: "Bearer" in "access_token=Bearer <token>",
+	// or "rapt=" in "Bearer rapt=<value>". The Bearer and name=value
+	// patterns are therefore also searched on their own.
+	secretRegexps = []*regexp.Regexp{
+		regexp.MustCompile(strings.Join(secretPatterns, "|")),
+		regexp.MustCompile(keptPattern + `|` + bearerPattern),
+		regexp.MustCompile(nameValuePattern),
+	}
+	keptMatch = regexp.MustCompile(`^` + keptPattern + `$`)
+)
 
 // redact replaces token-like strings in s with "[REDACTED]".
 func redact(s string) string {
-	return secretPattern.ReplaceAllString(s, "[REDACTED]")
+	return redactValues(s, nil)
+}
+
+const redactedPlaceholder = "[REDACTED]"
+
+// redactValues replaces everything secretPatterns match in s, and every
+// occurrence of each of values, with "[REDACTED]".
+//
+// It finds all the matches in s first and replaces overlapping ones as one.
+// Doing the two kinds one after the other would leave part of a secret
+// behind where they overlap: the first replacement changes the text the
+// second one needed to see.
+func redactValues(s string, values []string) string {
+	var spans [][2]int // [start, end) of each match
+	for _, re := range secretRegexps {
+		for _, m := range re.FindAllStringIndex(s, -1) {
+			if keptMatch.MatchString(s[m[0]:m[1]]) {
+				continue
+			}
+			spans = append(spans, [2]int{m[0], m[1]})
+		}
+	}
+	for _, v := range values {
+		for from := 0; ; {
+			i := strings.Index(s[from:], v)
+			if i < 0 {
+				break
+			}
+			spans = append(spans, [2]int{from + i, from + i + len(v)})
+			from += i + 1
+		}
+	}
+	if len(spans) == 0 {
+		return s
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+	var b strings.Builder
+	pos := 0 // end of the last span replaced
+	for _, sp := range spans {
+		if sp[0] < pos {
+			pos = max(pos, sp[1]) // overlaps the last span: same "[REDACTED]"
+			continue
+		}
+		b.WriteString(s[pos:sp[0]])
+		b.WriteString(redactedPlaceholder)
+		pos = sp[1]
+	}
+	b.WriteString(s[pos:])
+	return b.String()
+}
+
+// minScrubLen is the shortest value scrubSecrets replaces. A shorter value
+// could also match ordinary words in an error message.
+const minScrubLen = 8
+
+// scrubSecrets replaces the given values, and anything secretPatterns
+// match, with "[REDACTED]" in err's Code, Subtype, Description and Err
+// text, if err is a *RefreshError, and returns err. It looks for each value
+// as it is and URL-encoded, and ignores values shorter than minScrubLen.
+//
+// redact only knows what Google credentials look like. scrubSecrets is for
+// the secrets a request sent, so that a server or proxy that echoes one back
+// can't put it in the error even if it has no recognizable shape.
+func scrubSecrets(err error, secrets ...string) error {
+	var re *RefreshError
+	if !errors.As(err, &re) {
+		return err
+	}
+	values := secretValues(secrets)
+	re.Code, re.Subtype, re.Description = redactValues(re.Code, values), redactValues(re.Subtype, values), redactValues(re.Description, values)
+	if re.Err != nil {
+		msg := re.Err.Error()
+		if scrubbed := redactValues(msg, values); scrubbed != msg {
+			// Keep the original error for errors.Is and errors.As.
+			re.Err = &detachedError{msg: scrubbed, cause: re.Err}
+		}
+	}
+	return err
+}
+
+// secretValues returns the forms of secrets to look for in an error: each
+// one as it is and URL-encoded. It leaves out values shorter than
+// minScrubLen.
+func secretValues(secrets []string) []string {
+	var values []string
+	for _, s := range secrets {
+		if len(s) < minScrubLen {
+			continue
+		}
+		values = append(values, s)
+		if enc := url.QueryEscape(s); enc != s {
+			values = append(values, enc)
+		}
+	}
+	return values
 }
 
 // sanitize redacts s and shortens it.
@@ -254,13 +420,13 @@ var retryableOAuthErrors = map[string]bool{
 // so a 5xx, 408 or 429 is transient whatever the body says. The OAuth codes
 // internal_failure, server_error and temporarily_unavailable are transient
 // too, in either the "error" or the "error_description" field, as in
-// google-auth. Code, Subtype and Description are redacted. The body may be
+// google-auth. Code, Subtype and Description are then redacted: the given
+// secrets by value, and anything secretPatterns match. The body may be
 // an RFC 6749 error ({"error": "...", "error_subtype": ..., "error_description": ...})
 // or a google.rpc.Status error ({"error": {"code", "message", "status"}}).
-func classifyResponse(statusCode int, body []byte) *RefreshError {
+func classifyResponse(statusCode int, body []byte, secrets ...string) *RefreshError {
 	e := &RefreshError{Kind: KindUnknown, StatusCode: statusCode}
 	parseErrorBody(body, e)
-	e.Code, e.Subtype, e.Description = redact(e.Code), redact(e.Subtype), redact(e.Description)
 	switch {
 	case statusCode >= 500, statusCode == http.StatusRequestTimeout, statusCode == http.StatusTooManyRequests,
 		retryableOAuthErrors[e.Code], retryableOAuthErrors[e.Description]:
@@ -272,6 +438,8 @@ func classifyResponse(statusCode int, body []byte) *RefreshError {
 	case nonRetryableOAuthErrors[e.Code]:
 		e.Kind = KindInvalidGrant
 	}
+	values := secretValues(secrets)
+	e.Code, e.Subtype, e.Description = redactValues(e.Code, values), redactValues(e.Subtype, values), redactValues(e.Description, values)
 	return e
 }
 
@@ -389,8 +557,9 @@ func classifyTransportError(ctx context.Context, err error) error {
 	return &RefreshError{Kind: kind, Err: err}
 }
 
-// detachedError keeps the original message and the error that decided the
-// kind, but not the context error it also wrapped.
+// detachedError has its own message and unwraps to cause only. It is used
+// to keep the error that decided the kind without the context error it also
+// wrapped, and by scrubSecrets to change an error's text.
 type detachedError struct {
 	msg   string
 	cause error
@@ -432,16 +601,16 @@ const maxResponseBody = 1 << 20
 
 // doRequest sends req with client and returns the status code and body of a
 // 2xx response. Any failure is returned as classifyTransportError or
-// classifyResponse describes.
-func doRequest(ctx context.Context, client *http.Client, req *http.Request) (int, []byte, error) {
+// classifyResponse describes, with secrets (what req sent) redacted.
+func doRequest(ctx context.Context, client *http.Client, req *http.Request, secrets ...string) (int, []byte, error) {
 	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
-		return 0, nil, classifyTransportError(ctx, err)
+		return 0, nil, scrubSecrets(classifyTransportError(ctx, err), secrets...)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
-		return 0, nil, classifyTransportError(ctx, err)
+		return 0, nil, scrubSecrets(classifyTransportError(ctx, err), secrets...)
 	}
 	ok := resp.StatusCode >= 200 && resp.StatusCode <= 299
 	if len(body) > maxResponseBody {
@@ -455,7 +624,7 @@ func doRequest(ctx context.Context, client *http.Client, req *http.Request) (int
 		body = body[:maxResponseBody]
 	}
 	if !ok {
-		return 0, nil, classifyResponse(resp.StatusCode, body)
+		return 0, nil, classifyResponse(resp.StatusCode, body, secrets...)
 	}
 	return resp.StatusCode, body, nil
 }
